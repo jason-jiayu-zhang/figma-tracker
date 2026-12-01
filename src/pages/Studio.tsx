@@ -5,7 +5,9 @@ import FileVolumeBreakdown from "../components/FileVolumeBreakdown";
 import TopNav from "../components/TopNav";
 import AppShell, { Field, SidebarSkeleton, SidebarControls, SidebarSwitcher, type SidebarSection } from "../components/AppShell";
 import { Check, Telescope, Layers, ChevronDown, Grid3x3, Flame, Code, Palette, Ruler, Database } from "lucide-react";
+import { format, parseISO, subDays } from "date-fns";
 import { useFigmaData } from "../useFigmaData";
+import { FileVolume } from "../types";
 import { Button, SegmentedControl, Popover, SHELL } from "../components/ui";
 import { ColorPicker, StyleOption, SnippetRow, PublishForm, PublishControl } from "../components/embedControls";
 import { useEmbedSettings } from "../useEmbedSettings";
@@ -469,12 +471,10 @@ function breakdownControls(breakdown: ReturnType<typeof useBreakdownSettings>): 
 }
 
 export default function Studio() {
-  const { activity, loading, files, selectedFileKeys, setSelectedFileKeys, setFilterMine, days, setDays } = useFigmaData();
-
   // Studio shows all edits (not just mine) so file selection works for any file.
-  useEffect(() => {
-    setFilterMine(false);
-  }, [setFilterMine]);
+  const { activity, loading, files } = useFigmaData({ activity: true, mine: false });
+  const [selectedFileKeys, setSelectedFileKeys] = useState<string[]>([]);
+  const [days, setDays] = useState(365);
 
   const {
     published,
@@ -517,15 +517,34 @@ export default function Studio() {
   const streak = useStreakSettings();
   const breakdown = useBreakdownSettings();
 
-  // Live breakdown preview off the user's own authed data, trimmed to the
-  // selected range client-side so it reacts without refetching.
-  const previewActivity = useMemo(() => {
-    if (!activity) return null;
-    const cutoff = new Date();
-    cutoff.setDate(cutoff.getDate() - (breakdown.days - 1));
-    const cutoffStr = cutoff.toISOString().slice(0, 10);
-    return { ...activity, rows: (activity.rows ?? []).filter((r) => r.activity_date >= cutoffStr) };
-  }, [activity, breakdown.days]);
+  // Both previews derive from the one year of activity already loaded, so changing
+  // files or ranges never refetches.
+  const heatmapData = useMemo(() => {
+    const totals: Record<string, number> = {};
+    for (const r of activity?.rows ?? []) {
+      if (selectedFileKeys.length > 0 && !selectedFileKeys.includes(r.figma_files.file_key)) continue;
+      totals[r.activity_date] = (totals[r.activity_date] || 0) + r.version_count;
+    }
+    return totals;
+  }, [activity, selectedFileKeys]);
+
+  const breakdownFiles = useMemo(() => {
+    if (!activity) return [];
+    const firstDay = format(subDays(parseISO(activity.lastDay), breakdown.days - 1), "yyyy-MM-dd");
+    const volumes: Record<string, FileVolume> = {};
+    for (const r of activity.rows) {
+      if (r.activity_date < firstDay) continue;
+      const { file_key, name } = r.figma_files;
+      volumes[file_key] ||= {
+        file_key,
+        name,
+        version_count: 0,
+        last_modified: files.find((f) => f.file_key === file_key)?.last_modified ?? null,
+      };
+      volumes[file_key].version_count += r.version_count;
+    }
+    return Object.values(volumes);
+  }, [activity, files, breakdown.days]);
 
   const checkerboard = useCallback(
     (): React.CSSProperties => ({
@@ -695,7 +714,8 @@ export default function Studio() {
                 style={transparentBg ? checkerboard() : { backgroundColor: activeBg }}
               >
                 <Heatmap
-                  data={activity?.dailyTotals ?? {}}
+                  data={heatmapData}
+                  lastDay={activity?.lastDay}
                   theme={embedStyle === "GitHub Style" ? "dark" : "light"}
                   customTheme={activeTheme}
                   days={days}
@@ -707,8 +727,7 @@ export default function Studio() {
                 style={breakdown.transparentBg ? { ...checkerboard(), height: 320 } : { backgroundColor: breakdown.activeBg, height: 320 }}
               >
                 <FileVolumeBreakdown
-                  activity={previewActivity}
-                  files={files}
+                  files={breakdownFiles}
                   embedded
                   cardRadius={breakdown.radius}
                   textColor={breakdown.activeText}

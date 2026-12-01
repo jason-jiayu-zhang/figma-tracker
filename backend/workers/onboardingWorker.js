@@ -2,7 +2,8 @@ const EventEmitter = require("events");
 const axios = require("axios");
 const supabase = require("../supabaseClient");
 const figma = require("../figmaService");
-const { runSyncAfterDelay } = require("../syncService");
+const { syncNewFile } = require("../syncService");
+const { invalidateOwner } = require("../activityStore");
 const { encrypt } = require("../tokenCrypto");
 const { normalizeFileKeys } = require("../lib/fileKeys");
 
@@ -66,7 +67,7 @@ worker.on("fetch_file_metadata", async ({ fileKey, access_token, userId }) => {
     console.log(`[onboardingWorker] Fetching metadata for file ${fileKey} (owner ${userId})...`);
     const meta = await figma.getFileMeta(fileKey, access_token);
 
-    const { error: upsertErr } = await supabase
+    const { data: saved, error: upsertErr } = await supabase
       .from("figma_files")
       .upsert(
         {
@@ -76,16 +77,17 @@ worker.on("fetch_file_metadata", async ({ fileKey, access_token, userId }) => {
           thumbnail_url: meta.thumbnailUrl,
           last_modified: meta.lastModified,
           updated_at: new Date().toISOString(),
-          sync_completed: false,
         },
         { onConflict: "owner_user_id,file_key" },
-      );
+      )
+      .select("id")
+      .single();
 
     if (upsertErr) throw upsertErr;
     console.log(`[onboardingWorker] File metadata for ${fileKey} saved successfully.`);
 
-    // Trigger history sync
-    runSyncAfterDelay(100);
+    invalidateOwner(userId);
+    syncNewFile(saved.id);
   } catch (err) {
     console.error(`[onboardingWorker] File metadata fetch failed for ${fileKey}:`, err.message);
   }

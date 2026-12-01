@@ -6,6 +6,7 @@ import {
   subDays,
   startOfToday,
   eachDayOfInterval,
+  parseISO,
 } from "date-fns";
 
 /* ── Types ─────────────────────────────────────────── */
@@ -42,11 +43,13 @@ interface HeatmapProps {
       values render a narrower grid — used by the marketing previews so the
       widget fits compact surfaces without clipping. */
   days?: number;
+  /** Last day drawn (YYYY-MM-DD). Defaults to yesterday: today is never shown. */
+  lastDay?: string;
 }
 
 /* ── Component ─────────────────────────────────────── */
 
-export default function Heatmap({ data, theme = "light", customTheme, profileUrl, days = 365 }: HeatmapProps) {
+export default function Heatmap({ data, theme = "light", customTheme, profileUrl, days = 365, lastDay }: HeatmapProps) {
   const componentRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const [tooltip, setTooltip] = useState<TooltipState>({
@@ -82,8 +85,7 @@ export default function Heatmap({ data, theme = "light", customTheme, profileUrl
   const tSmallFontSize = 9 * scale;
 
   const weeks = useMemo(() => {
-    const today = startOfToday();
-    const end = today;
+    const end = lastDay ? parseISO(lastDay) : subDays(startOfToday(), 1);
     const start = subDays(end, Math.max(0, days - 1));
 
     const daysArr = eachDayOfInterval({ start, end });
@@ -110,7 +112,7 @@ export default function Heatmap({ data, theme = "light", customTheme, profileUrl
     }
 
     return result;
-  }, [days]);
+  }, [days, lastDay]);
 
   const monthLabels = useMemo(() => {
     const labels: { label: string; x: number }[] = [];

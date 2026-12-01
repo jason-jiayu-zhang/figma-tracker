@@ -1,25 +1,23 @@
 # Deployment Guide
 
-This app has a **dynamic Node/Express backend** with a **continuous Figma sync**, plus
+This app has a **dynamic Node/Express backend** with a **once-daily Figma sync**, plus
 a Vite/React frontend. The backend and sync are **stateful and long-running**, so they
 run on **Render** as a single web service — this is the canonical production target.
 The same service serves the built static frontend (`dist/`) and the `/api` routes.
 
 Two ways to run the sync on Render:
 
-- **Paid (Starter+) instance — resident loop.** The instance stays always-on, so the
-  in-process adaptive sync loop in `server.js` runs continuously. Leave `RESIDENT_SYNC`
-  unset. This gives near-real-time freshness (2s–10s adaptive).
-- **Free instance — external cron.** Render's free web service sleeps after ~15 min
-  idle and can't host an always-on loop, so set `RESIDENT_SYNC=off` and drive sync from
-  a **free external scheduler** (cron-job.org) that pings `GET /api/sync/incremental`
-  a few times an hour (§6), plus a second cron-job.org job pinging `GET /health` every
-  10 min to keep the instance warm (§6.5). That uses ~744 of the 750 free instance-hours
-  per month, so it only works if this is the **only** free web service in the workspace.
-  The frontend still shows a "waking up" note in case a cold start happens anyway.
+- **Always-on instance (paid, or free with the §6.5 keep-warm ping) — resident schedule.**
+  Leave `RESIDENT_SYNC` unset. The process fetches each file once per sync day (08:00 UTC
+  rollover) and checks hourly for anything a restart or failure missed. No external
+  scheduler needed.
+- **Free instance that sleeps — external cron.** Set `RESIDENT_SYNC=off` and have a free
+  scheduler (cron-job.org) call `GET /api/sync` (§6). Add the §6.5 ping if you also want
+  to avoid cold starts; it uses ~744 of the 750 free instance-hours per month, so it only
+  works if this is the **only** free web service in the workspace.
 
-> **Serverless note:** the backend cannot run on a serverless host — the sync loop is
-> long-running and stateful, and serverless functions are short-lived. If you ever host
+> **Serverless note:** the backend cannot run on a serverless host — the sync is
+> long-running and the per-user activity cache lives in process memory. If you ever host
 > the static frontend separately, point `VITE_API_URL` at the Render origin; the
 > supported setup is the single Render service above.
 
@@ -54,8 +52,7 @@ dashboard, never commit them.
 | `SESSION_SECRET` | Long random string used to sign the `ft_session` JWT. Generate with `openssl rand -hex 32`. **Never reuse the dev placeholder.** |
 | `TOKEN_ENCRYPTION_KEY` | Random string (≥32 chars) used to encrypt Figma OAuth tokens at rest (AES-256-GCM). The server **refuses to start** without it. Generate with `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`. Use a **different** value than dev, and **do not rotate it casually** — changing it makes already-encrypted tokens undecryptable (affected users must re-auth). |
 | `CRON_SECRET` | Shared secret that authorizes the cron-triggered sync endpoints. Generate with `openssl rand -hex 32`. Required whenever sync is driven by an external scheduler (see §6). |
-| `FIGMA_WEBHOOK_PASSCODE` | Shared secret echoed back by Figma Webhooks v2 on every delivery to `POST /api/webhook` — the only credential the delivery carries. Generate with `openssl rand -hex 32` and use the same value when creating the webhook subscription. Unset ⇒ all webhook deliveries are rejected with `401`. |
-| `RESIDENT_SYNC` | Set to `off` on a free instance driven by an external cron (§6) so the always-on in-process loop does **not** run. Leave unset on a paid/always-on instance to keep the resident adaptive loop. |
+| `RESIDENT_SYNC` | Set to `off` when an external cron drives sync (§6). Leave unset to use the in-process daily schedule. |
 
 Do **not** set `DEV_LOGIN` in production. It unlocks `GET /api/oauth/dev-login`, a
 localhost-only bypass of Figma OAuth; the endpoint is already gated to non-HTTPS hosts,
@@ -78,9 +75,8 @@ Frontend build-time variables (must be present at build time — set them in Ren
 ### Free-instance note
 
 Render's **free** web service spins down after ~15 min of inactivity, so the first
-request after idle is slow (cold start) and an always-on sync loop can't run. Either
-upgrade to a paid instance for the resident loop, or keep the free instance and drive
-sync via external cron (§6). To avoid cold starts on the free tier, ping `/health` every
+request after idle is slow (cold start) and the in-process schedule can't fire. Either
+keep the instance awake, or drive sync via external cron (§6). To avoid cold starts on the free tier, ping `/health` every
 10 min (§6.5) — that consumes nearly the whole 750 instance-hour monthly allowance, so
 keep this as your only free web service. Otherwise let it sleep; the frontend tells
 users a first load may take a moment.
@@ -150,22 +146,21 @@ DNS split. The Render URL works as-is if you don't want one.
 - Visit the origin logged out → the sign-in page renders with a Connect Figma button.
 - Complete OAuth → lands on `/studio`, `ft_session` cookie set (httpOnly, Secure, SameSite=Lax).
 - `GET /api/user/me` returns the logged-in user (not 401).
-- Confirm sync is running: on a paid instance, the Render logs show the resident loop
-  (`[service-v3] Starting adaptive page sync`); on a free instance, confirm the external
-  cron (§6) is hitting `/api/sync/incremental` with `200`s.
+- Confirm sync is running: after 08:00 UTC the logs show `[sync] Daily sync: N file(s) due`
+  followed by `[sync] Done.` With an external cron (§6), its calls return `202`.
 
 ---
 
-## 6. Free-tier sync via external cron ($0, a few times an hour)
+## 6. Free-tier sync via external cron ($0, once a day)
 
-The resident sync loop needs an always-on host. On Render's **free** instance the process
-spins down when idle, so drive sync with a **free external scheduler** instead. This keeps
-the whole stack at $0.
+The in-process schedule needs an awake host. On Render's **free** instance the process
+spins down when idle, so drive sync with a **free external scheduler** instead.
 
-**How it works:** the sync loop is gated by `RESIDENT_SYNC` (`server.js`). With
-`RESIDENT_SYNC=off`, the process just serves HTTP and idles; an external cron hits
-`GET /api/sync/incremental` on a schedule, and that endpoint is protected by `CRON_SECRET`
-(`protectCron` in `backend/routes/api.js`).
+**How it works:** with `RESIDENT_SYNC=off` the process just serves HTTP and idles; an
+external cron hits `GET /api/sync`, protected by `CRON_SECRET` (`protectCron` in
+`backend/routes/api.js`). The call answers `202` right away and syncs in the background.
+It is idempotent: each file is fetched at most once per sync day, so extra calls cost one
+small query. `/api/sync/incremental` is the same endpoint under its older URL.
 
 ### 6.1 Configure the free Render instance
 On the Render service from §1, additionally set:
@@ -176,34 +171,27 @@ Note the service URL (`https://<your-service>.onrender.com`).
 
 ### 6.2 Schedule the sync (cron-job.org, free)
 1. Create an account at https://cron-job.org → **Create cronjob**.
-2. **URL:** `https://<your-service>.onrender.com/api/sync/incremental`
-3. **Schedule:** every 30 minutes. Render's idle timeout is ~15 min after the *last*
-   request, so each cron hit keeps the instance awake ~15 min regardless of how fast
-   the sync itself runs — duty cycle is roughly `15 / interval`. At 30 min that's
-   ~360 instance-hours/month from the cron alone, comfortably under Render's 750/month
-   free-tier cap (§ Free-instance note in §1) with headroom for real user traffic. A
-   tighter interval (e.g. the old "every 3–5 min") defeats the free tier by keeping it
-   perpetually warm — same instance-hours as a paid always-on service. The tradeoff is
-   background sync freshness, not user-facing latency: a logged-in user's own page load
-   always fetches live (§ frontend cold-start note below).
+2. **URL:** `https://<your-service>.onrender.com/api/sync`
+3. **Schedule:** daily at 08:05 UTC, plus one or two later runs (e.g. 08:20 and 12:30) to
+   finish anything the first one missed: a free instance can be put to sleep mid-run, and
+   failed files become retryable after 4 hours.
 4. **Request headers:** add `Authorization: Bearer <your CRON_SECRET>`. This is the only
    accepted form; a `?key=` query param is rejected because URLs end up in access logs.
-5. (Optional) Add a second job hitting `GET /api/sync` (full sync) once a day.
 
 GitHub Actions `schedule:` works too, but its minimum is ~5 min and runs are often
 delayed under load — cron-job.org is more punctual for this.
 
 ### 6.3 Cold starts without a keep-warm ping
-If you skip §6.5, the instance sleeps between cron hits and real user visits. The
+If you skip §6.5, the instance sleeps between visits. The
 first request after idle (whoever sends it — cron or a user) pays Render's cold-start
 cost, roughly tens of seconds. The frontend's initial session check (`App.tsx`) shows a
 "waking up the server" message if that first load runs long, so this reads as expected
 behavior rather than a broken app.
 
 ### 6.4 Verify
-- `curl -s -H "Authorization: Bearer $CRON_SECRET" https://<your-service>.onrender.com/api/sync/incremental`
-  → `{"ok":true,"updateFound":...}`. Without the header → `401 Unauthorized`.
-- Confirm the cron-job.org execution history shows `200` responses.
+- `curl -s -H "Authorization: Bearer $CRON_SECRET" https://<your-service>.onrender.com/api/sync`
+  → `{"ok":true}`. Without the header → `401 Unauthorized`.
+- Confirm the cron-job.org execution history shows `202` responses.
 
 > Security note: `protectCron` fails closed. With no `CRON_SECRET` set, the sync
 > endpoints return `401` rather than running — so `CRON_SECRET` must be set on any

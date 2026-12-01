@@ -10,9 +10,9 @@ GitHub-style activity tracker and embed studio for Figma files. Users log in wit
   - **File Volume Breakdown**: Visual breakdown of version activity across tracked files.
 - **Multi-Account OAuth**: Log in with Figma OAuth; every user sees and tracks only their own files, with a toggle between **My changes** (`mode=individual`) and **All changes** (`mode=all`).
 - **Multi-File Management**: Track multiple Figma files simultaneously, filter widgets by specific files, or archive/unarchive files from the Files page (`/files`) without losing history.
-- **Rich Activity & Insights**: Syncs version labels, descriptions, designer attribution, file comments (`file_comments:read`), and dev resources (`file_dev_resources:read`) to compute streaks, velocity, and activity insights.
+- **Rich Activity & Insights**: Syncs version labels, descriptions, designer attribution, file comments (`file_comments:read`), and dev resources (`file_dev_resources:read`) and computes streaks and activity totals.
 - **Opt-In Public Sharing**: Publishing is off by default and controlled in Settings (`/settings`) via `public_enabled` and a custom `profile_slug`.
-- **Adaptive, Cron, or Webhook Syncing**: Runs an in-process adaptive sync loop by default, or can be driven by an external cron (`RESIDENT_SYNC=off`) and Figma Webhooks v2 (`POST /api/webhook`).
+- **Once-Daily Syncing**: Each file is fetched once a day, by an in-process schedule or an external cron (`RESIDENT_SYNC=off`). Widgets show complete days only, so today's edits appear after the next sync.
 - **Encrypted Tokens**: Figma OAuth access and refresh tokens are encrypted at rest (AES-256-GCM) and refreshed automatically before expiry.
 
 ## Tech Stack
@@ -20,7 +20,7 @@ GitHub-style activity tracker and embed studio for Figma files. Users log in wit
 - **Frontend**: React 19, TypeScript, Vite 7, React Router 8, Tailwind CSS v4 (`@tailwindcss/vite`), Lucide React, `react-colorful`, `date-fns`, `axios`, `posthog-js`, `react-helmet-async`.
 - **Backend**: Node.js, Express, `node-cron`, `jsonwebtoken`, `cookie-parser`, `cors`.
 - **Database**: Supabase (PostgreSQL).
-- **APIs**: Figma REST API (OAuth2, Current User, File Metadata, Version History, Comments, Dev Resources, Webhooks v2).
+- **APIs**: Figma REST API (OAuth2, Current User, File Metadata, Version History, Comments, Dev Resources).
 
 ## Setup
 
@@ -57,10 +57,7 @@ TOKEN_ENCRYPTION_KEY=replace_me_with_a_random_32_byte_hex_string
 # Authorizes cron-driven sync endpoints (/api/sync, /api/sync/incremental)
 CRON_SECRET=
 
-# Must match the passcode used when creating the Figma webhook subscription (POST /api/webhook)
-FIGMA_WEBHOOK_PASSCODE=
-
-# Set to `off` when an external scheduler drives sync instead of the in-process loop
+# Set to `off` when an external scheduler drives sync instead of the in-process schedule
 RESIDENT_SYNC=
 
 # Local dev only: unlocks GET /api/oauth/dev-login to bypass Figma OAuth on localhost
@@ -91,13 +88,15 @@ The application will be available at `http://localhost:5173` (Vite dev server, w
 ## Project Structure
 
 - `backend/`: Backend services, API routes, and workers.
-  - `routes/`: Express routers (`api.js` for sync/data/public/badge/webhook endpoints, `oauth.js` for Figma OAuth + dev-login, `user.js` for session user, file tracking/archiving, and profile settings).
-  - `syncService.js`: Full and incremental page-based version, comment, and dev-resource syncing with per-owner OAuth token refresh.
+  - `routes/`: Express routers (`api.js` for sync/data/public/badge endpoints, `oauth.js` for Figma OAuth + dev-login, `user.js` for session user, file tracking/archiving, and profile settings).
+  - `syncService.js`: Once-daily version, comment, and dev-resource syncing with per-owner OAuth token refresh.
+  - `activityStore.js`: Per-owner copy of synced history, read from Supabase once per sync day and used by every data route.
   - `figmaService.js`: Figma REST API client and pagination handling.
   - `supabaseClient.js`: Supabase service client and `ft_session` JWT cookie helpers.
   - `tokenCrypto.js`: AES-256-GCM encryption/decryption for stored OAuth tokens.
   - `badgeFont.js`: Embedded Urbanist WOFF2 subsets for server-rendered SVG badges.
   - `lib/streaks.js`: Activity streak calculation logic (with tests in `streaks.test.js`).
+  - `lib/syncWindow.js`: Sync-day boundaries, retry and skip rules (with tests in `syncWindow.test.js`).
   - `workers/onboardingWorker.js`: Background event worker for seeding initial files after OAuth callback.
 - `src/`: React + TypeScript frontend application.
   - `pages/`:
@@ -109,16 +108,16 @@ The application will be available at `http://localhost:5173` (Vite dev server, w
     - `Landing.tsx`: Marketing landing and sign-in page (`/`).
     - `About.tsx`, `Docs.tsx`, `Privacy.tsx`, `Terms.tsx`: Public documentation and legal pages.
   - `components/`: `TopNav.tsx`, `Heatmap.tsx`, `FileVolumeBreakdown.tsx`, `embedControls.tsx`, `AddFileModal.tsx`, `Footer.tsx`, `LegalLayout.tsx`, `Seo.tsx`, and shared UI primitives (`ui.tsx`).
-  - `useFigmaData.ts`, `useEmbedSettings.ts`, `useStreakSettings.ts`, `useBreakdownSettings.ts`: Hooks for data fetching, polling, and persisted widget customization.
-- `server.js`: Express entry point — serves the built frontend (`dist/`), `/health`, and `/api`, and runs the resident sync loop when `RESIDENT_SYNC` is not `off`.
+  - `useFigmaData.ts`, `useEmbedSettings.ts`, `useStreakSettings.ts`, `useBreakdownSettings.ts`: Hooks for data fetching and persisted widget customization.
+- `server.js`: Express entry point — serves the built frontend (`dist/`), `/health`, and `/api`, and runs the resident sync schedule when `RESIDENT_SYNC` is not `off`.
 - `schema.sql`: Idempotent PostgreSQL schema for Supabase (`users`, `oauth_states`, `teams`, `figma_files`, `file_versions`, `file_comments`, `dev_resources`, `sync_sessions`, `daily_activity`).
 
 ## Sync Logic
 
-- **Adaptive Page Sync**: Checks one file per tick (round-robin by `updated_at`), polling every 2s when new versions are found and backing off to 10s when idle. Pages backward through recent versions and backfills older history using stored cursors (`sync_cursor`).
-- **Scheduled Full Sync**: Runs daily at midnight (when resident sync is active) or via `GET /api/sync`.
-- **Webhooks & Manual Sync**: Accepts Figma Webhooks v2 deliveries at `POST /api/webhook` (debounced by 30s) and manual user-triggered syncs from the UI at `POST /api/sync/manual`.
-- **Resident or External Cron**: On an always-on host, the sync loop runs in-process; on free hosts set `RESIDENT_SYNC=off` and drive `GET /api/sync/incremental` (authorized with `CRON_SECRET`) from an external scheduler. Sync cursors and state live in Supabase, so either mode is safe across restarts.
+- **Once a Day**: A sync day starts at 08:00 UTC (midnight PST / 1am PDT). Each file is fetched once per sync day: metadata first, then only versions newer than those stored. Version history is skipped entirely for files that weren't touched.
+- **Complete Days Only**: Every data route stops at the last calendar day (in the viewer's timezone) that had fully ended when the sync day began. Today is never shown.
+- **Idempotent Trigger**: `GET /api/sync` (authorized with `CRON_SECRET`) syncs whatever is still due and does nothing otherwise, so it is safe to call at any frequency. Failed files are retried every 4 hours; interrupted backfills resume from `sync_cursor`.
+- **New Files**: Adding a file imports that file's history right away, without touching any other file.
 
 ## License
 

@@ -18,7 +18,7 @@ posthog.init(POSTHOG_KEY, {
 });
 
 // Never persist anything for embed viewers, even if they happen to be signed in.
-function isEmbedContext(): boolean {
+export function isEmbedContext(): boolean {
   try {
     return (
       window.location.pathname.startsWith('/embed-widget') ||

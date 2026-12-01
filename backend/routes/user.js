@@ -3,7 +3,8 @@ const { serverError } = require("../lib/http");
 const supabase = require("../supabaseClient");
 const { decrypt } = require("../tokenCrypto");
 const figma = require("../figmaService");
-const { ensureFreshToken, runSyncAfterDelay } = require("../syncService");
+const { ensureFreshToken, syncNewFile } = require("../syncService");
+const { invalidateOwner } = require("../activityStore");
 const { getSessionUser, clearSessionCookie } = supabase;
 const { isValidFileKey } = require("../lib/fileKeys");
 const router = express.Router();
@@ -98,7 +99,6 @@ router.get("/export", async (req, res) => {
     const keyById = Object.fromEntries(files.map((f) => [f.id, f.file_key]));
 
     let versions = [];
-    let daily = [];
     if (ids.length) {
       versions = (
         await fetchAll(() =>
@@ -109,16 +109,17 @@ router.get("/export", async (req, res) => {
             .order("created_at", { ascending: true }),
         )
       ).map(({ file_id, ...v }) => ({ file_key: keyById[file_id], ...v }));
-      daily = (
-        await fetchAll(() =>
-          supabase
-            .from("daily_activity")
-            .select("file_id, activity_date, version_count")
-            .in("file_id", ids)
-            .order("activity_date", { ascending: true }),
-        )
-      ).map(({ file_id, ...d }) => ({ file_key: keyById[file_id], ...d }));
     }
+
+    const dailyCounts = {};
+    for (const v of versions) {
+      const key = `${v.file_key} ${v.created_at.slice(0, 10)}`;
+      dailyCounts[key] = (dailyCounts[key] || 0) + 1;
+    }
+    const daily = Object.entries(dailyCounts).map(([key, version_count]) => {
+      const [file_key, activity_date] = key.split(" ");
+      return { file_key, activity_date, version_count };
+    });
 
     const payload = {
       exported_at: new Date().toISOString(),
@@ -194,7 +195,7 @@ router.post("/files", async (req, res) => {
       return res.status(502).json({ error: `Couldn't look up that file on Figma: ${detail}` });
     }
 
-    const { error: upsertErr } = await supabase
+    const { data: saved, error: upsertErr } = await supabase
       .from("figma_files")
       .upsert(
         {
@@ -205,11 +206,13 @@ router.post("/files", async (req, res) => {
           last_modified: meta.lastModified,
           updated_at: new Date().toISOString(),
           last_synced_at: new Date().toISOString(),
-          sync_completed: false,
         },
         { onConflict: "owner_user_id,file_key" },
-      );
+      )
+      .select("id")
+      .single();
     if (upsertErr) throw upsertErr;
+    invalidateOwner(user.id);
 
     res.status(201).json({
       success: true,
@@ -222,7 +225,7 @@ router.post("/files", async (req, res) => {
     });
 
     // Pull version history in the background (best-effort).
-    runSyncAfterDelay(100);
+    syncNewFile(saved.id);
   } catch (err) {
     console.error("[/api/user/files] Error:", err.message);
     serverError(res, err);
@@ -254,6 +257,7 @@ router.patch("/files/:fileKey", async (req, res) => {
     if (!updated || updated.length === 0) {
       return res.status(404).json({ error: "File not found" });
     }
+    invalidateOwner(session.id);
     res.json({ success: true, archived });
   } catch (err) {
     console.error("[/api/user/files/:fileKey PATCH] Error:", err.message);
@@ -277,6 +281,7 @@ router.delete("/files/:fileKey", async (req, res) => {
       .eq("file_key", fileKey);
 
     if (deleteErr) throw deleteErr;
+    invalidateOwner(session.id);
     res.json({ success: true, message: "File untracked successfully" });
   } catch (err) {
     console.error("[/api/user/files/:fileKey] Error:", err.message);
@@ -303,6 +308,7 @@ router.post("/disconnect", async (req, res) => {
       .delete()
       .eq("id", session.id);
     if (userError) throw userError;
+    invalidateOwner(session.id);
 
     clearSessionCookie(res);
     res.json({ success: true, message: "Disconnected and removed your data" });

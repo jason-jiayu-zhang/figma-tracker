@@ -7,7 +7,7 @@ const path = require("path");
 const apiRouter = require("./backend/routes/api");
 const oauthRouter = require("./backend/routes/oauth");
 const userRouter = require("./backend/routes/user");
-const { runSyncCoalesced, runPageSync } = require("./backend/syncService");
+const { runDailySync } = require("./backend/syncService");
 const { sessionGuard } = require("./backend/supabaseClient");
 
 const app = express();
@@ -51,6 +51,14 @@ app.use((req, res, next) => {
   next();
 });
 
+// API responses change about once a day: let browsers keep them but revalidate
+// every time, so an unchanged response costs a bodyless 304 and unpublishing or
+// logging out still takes effect immediately.
+app.use("/api", (req, res, next) => {
+  res.set("Cache-Control", "private, no-cache");
+  next();
+});
+
 // Reject sessions that were logged out or whose account was disconnected.
 // Public routes never read the session, so skip the lookup there.
 app.use("/api", (req, res, next) =>
@@ -62,7 +70,14 @@ app.get("/health", (req, res) => {
   res.status(200).type("text/plain").send("ok");
 });
 
-// Serve static frontend from Vite build directory
+// Serve static frontend from Vite build directory. Files in /assets have a content
+// hash in their name, so they never need to be downloaded (or revalidated) twice.
+// No SPA fallback there: a stale chunk URL must 404, not get index.html as JS.
+app.use(
+  "/assets",
+  express.static(path.join(__dirname, "dist", "assets"), { immutable: true, maxAge: "1y" }),
+  (req, res) => res.sendStatus(404),
+);
 app.use(express.static(path.join(__dirname, "dist")));
 
 // API routes
@@ -83,40 +98,17 @@ module.exports = app;
  * how Render runs it. Guarded so importing `app` (e.g. tests) doesn't listen.
  */
 if (require.main === module) {
-  // Resident background sync. ON by default (local dev). In production set
-  // RESIDENT_SYNC=off so an EXTERNAL cron drives GET /api/sync/incremental
-  // instead — this avoids a redundant always-on loop on the host and lets the
-  // process idle between scheduled hits. See DEPLOYMENT.md.
+  // Resident background sync. ON by default (local dev). Set RESIDENT_SYNC=off when
+  // an EXTERNAL cron drives GET /api/sync instead. See DEPLOYMENT.md.
   const RESIDENT_SYNC = process.env.RESIDENT_SYNC !== "off";
 
   if (RESIDENT_SYNC) {
-    // Adaptive sync loop
-    let currentInterval = 2000;
-    const syncLoop = () => {
-      setTimeout(async () => {
-        try {
-          const updateFound = await runPageSync();
-          const newInterval = updateFound ? 2000 : 10000;
-          if (currentInterval !== newInterval) {
-            console.log(`[service-v3] Sync interval changed to ${newInterval / 1000}s`);
-            currentInterval = newInterval;
-          }
-        } catch (err) {
-          console.error("[service-v3] Page sync failed:", err.message);
-          currentInterval = 10000;
-        }
-        syncLoop();
-      }, currentInterval);
-    };
-
-    console.log("[service-v3] Starting adaptive page sync (1x)...");
-    syncLoop();
-
-    // Daily sync at midnight
-    cron.schedule("0 0 * * *", () => {
-      console.log("[cron] Running scheduled daily sync...");
-      runSyncCoalesced().catch((err) => console.error("[cron] Sync failed:", err.message));
-    });
+    // Files are fetched once per sync day (08:00 UTC rollover); the hourly tick and
+    // the run at boot only pick up what a restart, sleep or failure missed.
+    const sync = () =>
+      runDailySync().catch((err) => console.error("[cron] Sync failed:", err.message));
+    cron.schedule("5 * * * *", sync, { timezone: "UTC" });
+    sync();
   } else {
     console.log("[service-v3] RESIDENT_SYNC=off — sync driven by external cron.");
   }
@@ -126,8 +118,8 @@ if (require.main === module) {
     console.log(`   Running at http://localhost:${PORT}`);
     console.log(
       RESIDENT_SYNC
-        ? `   Page sync: 3 pages adaptive (1s/5s)\n   Full sync: daily at midnight\n`
-        : `   Sync: external cron → GET /api/sync/incremental\n`,
+        ? `   Sync: once a day (08:00 UTC rollover)\n`
+        : `   Sync: external cron → GET /api/sync\n`,
     );
   });
 }

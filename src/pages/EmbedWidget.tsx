@@ -4,7 +4,7 @@ import axios from "axios";
 import { useSearchParams } from "react-router";
 import Heatmap, { HeatmapTheme } from "../components/Heatmap";
 import FileVolumeBreakdown from "../components/FileVolumeBreakdown";
-import { ActivityData, FigmaFile } from "../types";
+import { FileVolume } from "../types";
 import { APP_ORIGIN } from "../config";
 import { themeForStyle, breakdownThemeForStyle, styleBg } from "../embedThemes";
 
@@ -75,10 +75,10 @@ function StreakBadge({ searchParams }: { searchParams: URLSearchParams }) {
     if (!slug) return;
     const tz = browserTz();
     axios
-      .get(`/api/public/${encodeURIComponent(slug)}/insights?tz=${encodeURIComponent(tz)}`)
+      .get(`/api/public/${encodeURIComponent(slug)}/streak?tz=${encodeURIComponent(tz)}`)
       .then((res) => {
         const d = res.data || {};
-        setValue(metric === "edits" ? d?.named?.total ?? 0 : d?.streak?.current ?? 0);
+        setValue((metric === "edits" ? d.edits : d.streak) ?? 0);
       })
       .catch(() => {
         setValue(0);
@@ -152,8 +152,7 @@ function FileBreakdown({ searchParams }: { searchParams: URLSearchParams }) {
   const radiusRaw = parseInt(searchParams.get("radius") || "16", 10);
   const radius = Number.isNaN(radiusRaw) ? 16 : Math.max(0, Math.min(48, radiusRaw));
 
-  const [activity, setActivity] = useState<ActivityData | null>(null);
-  const [files, setFiles] = useState<Pick<FigmaFile, "file_key" | "last_modified">[]>([]);
+  const [files, setFiles] = useState<FileVolume[]>([]);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -163,19 +162,9 @@ function FileBreakdown({ searchParams }: { searchParams: URLSearchParams }) {
     }
     const tz = browserTz();
     axios
-      .get(`/api/public/${encodeURIComponent(slug)}/activity?mode=all&days=${days}&tz=${encodeURIComponent(tz)}`)
-      .then((res) => {
-        setActivity({
-          rows: res.data?.rows ?? [],
-          dailyTotals: res.data?.dailyTotals ?? {},
-          days,
-          filterMine: false,
-          myFigmaUserId: null,
-        });
-        setFiles(res.data?.files ?? []);
-      })
+      .get(`/api/public/${encodeURIComponent(slug)}/activity?view=files&mode=all&days=${days}&tz=${encodeURIComponent(tz)}`)
+      .then((res) => setFiles(res.data?.files ?? []))
       .catch(() => {
-        setActivity({ rows: [], dailyTotals: {}, days, filterMine: false, myFigmaUserId: null });
         setFiles([]);
         posthog.capture('error_widget_render', { widget: 'breakdown', error: 'api_error' });
       })
@@ -225,7 +214,7 @@ function FileBreakdown({ searchParams }: { searchParams: URLSearchParams }) {
   return (
     <div style={outerStyle}>
       <div style={containerStyle}>
-        <FileVolumeBreakdown activity={activity} files={files} embedded cardRadius={radius} textColor={activeText} cardColors={activeCards} />
+        <FileVolumeBreakdown files={files} embedded cardRadius={radius} textColor={activeText} cardColors={activeCards} />
       </div>
     </div>
   );
@@ -243,6 +232,7 @@ export default function EmbedWidget() {
   const days = Number.isNaN(daysRaw) ? 365 : Math.max(1, Math.min(3650, daysRaw));
 
   const [dailyTotals, setDailyTotals] = useState<Record<string, number>>({});
+  const [lastDay, setLastDay] = useState<string>();
   const [loading, setLoading] = useState(true);
 
   // Public embed: fetch from /api/public/:slug/activity (no auth/cookie required).
@@ -260,7 +250,10 @@ export default function EmbedWidget() {
       fileKeys.length > 0 ? `&fileKeys=${encodeURIComponent(fileKeys.join(","))}` : "";
     axios
       .get(`/api/public/${encodeURIComponent(slug)}/activity?mode=all&days=${days}&tz=${encodeURIComponent(tz)}${fileKeysParam}`)
-      .then((res) => setDailyTotals(res.data?.dailyTotals ?? {}))
+      .then((res) => {
+        setDailyTotals(res.data?.dailyTotals ?? {});
+        setLastDay(res.data?.lastDay);
+      })
       .catch(() => {
         setDailyTotals({});
         posthog.capture('error_widget_render', { widget: 'heatmap', error: 'api_error' });
@@ -384,6 +377,7 @@ export default function EmbedWidget() {
           customTheme={activeTheme}
           profileUrl={profileUrl}
           days={days}
+          lastDay={lastDay}
         />
       </div>
     </div>

@@ -11,7 +11,7 @@ import { BTN_PRIMARY, BTN_GHOST, PanelHeading } from '../components/pageStyles';
 
 export default function Profile() {
   const { user, refresh } = useSession();
-  const { allFiles, stats } = useFigmaData();
+  const { allFiles, stats } = useFigmaData({ stats: true });
 
   const [slug, setSlug] = useState('');
   const [publicEnabled, setPublicEnabled] = useState(false);

@@ -6,7 +6,7 @@ import React, {
   useState,
 } from "react";
 import axios from "axios";
-import { identifyUser, resetUser } from "./posthog";
+import { identifyUser, isEmbedContext, resetUser } from "./posthog";
 
 // Shape returned by GET /api/user/me (200 = logged in, 401 = not).
 export interface SessionUser {
@@ -61,6 +61,11 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
+    // Embeds are public and never use the session, so skip a request per view.
+    if (isEmbedContext()) {
+      setLoading(false);
+      return;
+    }
     refresh();
   }, [refresh]);
 
