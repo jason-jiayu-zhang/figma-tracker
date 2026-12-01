@@ -1,11 +1,10 @@
 import React, { useState, useEffect } from "react";
 import { CheckCircle2 } from "lucide-react";
-import { useFigmaData } from "../useFigmaData";
+import { addTrackedFile } from "../useFigmaData";
 import { Button, Modal } from "./ui";
 import { extractFileKey } from "../figmaKey";
 
 export default function AddFileModal({ isOpen, onClose, onSuccess }: { isOpen: boolean, onClose: () => void, onSuccess?: () => void }) {
-  const { addFile } = useFigmaData();
   const [newFileUrl, setNewFileUrl] = useState("");
   const [isAdding, setIsAdding] = useState(false);
   const [addError, setAddError] = useState<string | null>(null);
@@ -22,7 +21,7 @@ export default function AddFileModal({ isOpen, onClose, onSuccess }: { isOpen: b
 
     setAddError(null);
     setIsAdding(true);
-    const res = await addFile(finalKey);
+    const res = await addTrackedFile(finalKey);
     setIsAdding(false);
 
     if (res.success) {

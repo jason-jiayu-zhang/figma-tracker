@@ -125,7 +125,7 @@ function FileRow({
 }
 
 export default function Files() {
-  const { allFiles, removeFile, archiveFile, refresh, loading, stats, syncing, triggerSync } = useFigmaData();
+  const { allFiles, removeFile, archiveFile, refresh, loading, stats } = useFigmaData({ stats: true });
   const [showAddModal, setShowAddModal] = useState(false);
   const [searchParams, setSearchParams] = useSearchParams();
 
@@ -205,15 +205,18 @@ export default function Files() {
 
   const hasFiles = allFiles.length > 0;
   const lastSyncLabel = stats?.lastSync
-    ? formatDistanceToNowStrict(new Date(stats.lastSync), { addSuffix: true })
-    : "Never";
+    ? `Synced ${formatDistanceToNowStrict(new Date(stats.lastSync), { addSuffix: true })}`
+    : "Never synced";
 
   const actions = (
     <>
-      <Button size="pill" variant="ghost" onClick={() => triggerSync()} disabled={syncing} title="Sync now">
-        <RefreshCw size={16} className={syncing ? "animate-spin" : ""} />
-        <span className="max-sm:sr-only">{syncing ? "Syncing…" : `Synced ${lastSyncLabel}`}</span>
-      </Button>
+      <span
+        title="Files sync once a day. Today's edits appear after the next sync."
+        className="flex items-center gap-1.5 px-3 text-[13px] font-semibold text-muted tabular-nums whitespace-nowrap"
+      >
+        <RefreshCw size={16} aria-hidden="true" />
+        <span className="max-sm:sr-only">{lastSyncLabel}</span>
+      </span>
       <Button size="pill" onClick={() => setShowAddModal(true)}>
         <Plus size={16} /> <span className="max-sm:sr-only">Add File</span>
       </Button>

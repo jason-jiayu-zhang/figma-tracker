@@ -9,24 +9,22 @@ const FILES = [
   ["ddd444", "Brand Refresh", "Brand"],
   ["eee555", "Onboarding Flow", "Product"],
 ].map(([file_key, name, project_name], i) => ({
-  id: i + 1,
   file_key,
   name,
   project_name,
-  thumbnail_url: "",
-  last_modified: new Date(Date.now() - i * 86400000).toISOString(),
-  updated_at: new Date().toISOString(),
-  teamName: "Demo Team",
+  last_modified: new Date(Date.now() - (i + 1) * 86400000).toISOString(),
   versionCount: 40 + i * 17,
   archived_at: null,
 }));
 
+const dayAgo = (d: number) => new Date(Date.now() - d * 86400000).toISOString().slice(0, 10);
+
 function activity(days: number) {
   const rows: unknown[] = [];
   const dailyTotals: Record<string, number> = {};
-  for (let d = 0; d < days; d++) {
-    const date = new Date(Date.now() - d * 86400000).toISOString().slice(0, 10);
-    // Deterministic pseudo-random so the preview doesn't flicker between polls.
+  for (let d = 1; d <= days; d++) {
+    const date = dayAgo(d);
+    // Deterministic pseudo-random so the preview doesn't flicker between fetches.
     const seed = Math.sin(d * 12.9898) * 43758.5453;
     const r = seed - Math.floor(seed);
     if (r < 0.3) continue;
@@ -35,11 +33,11 @@ function activity(days: number) {
       const c = Math.floor(((r * (i + 2) * 7) % 5) * (i < 3 ? 1.5 : 0.6));
       if (!c) return;
       total += c;
-      rows.push({ activity_date: date, version_count: c, figma_files: { id: f.id, file_key: f.file_key, name: f.name } });
+      rows.push({ activity_date: date, version_count: c, figma_files: { file_key: f.file_key, name: f.name } });
     });
     if (total) dailyTotals[date] = total;
   }
-  return { rows, dailyTotals, days, filterMine: false, myFigmaUserId: "demo-user" };
+  return { rows, dailyTotals, lastDay: dayAgo(1) };
 }
 
 export function mockApi(): Plugin {
@@ -59,13 +57,11 @@ export function mockApi(): Plugin {
           case "/api/user/me":
             return send(200, { figma_user_id: "demo-user", handle: "demo", img_url: null, profile_slug: "demo", public_enabled: true });
           case "/api/stats":
-            return send(200, { filesTracked: FILES.length, totalVersions: 420, editsToday: 7, lastSync: new Date().toISOString(), lastSyncStatus: "ok", filterMine: false, myFigmaUserId: "demo-user", user: { display_name: "Demo", email: null, img_url: null, created_at: null } });
+            return send(200, { filesTracked: FILES.length, totalVersions: 420, lastSync: new Date().toISOString() });
           case "/api/activity":
             return send(200, activity(Number(url.searchParams.get("days")) || 365));
           case "/api/files":
             return send(200, FILES);
-          case "/api/insights":
-            return send(200, { mode: "all", tz: "UTC", streak: { current: 12, longest: 31 } });
           default:
             return send(200, {});
         }

@@ -39,9 +39,10 @@ export default function Docs() {
 
       <H>Tracking files</H>
       <P>
-        Fimanu syncs the files you select on a recurring basis. Each sync records
-        new versions, comments, and dev resource links so your activity history
-        stays current. Manage which files are tracked from the Files tab.
+        Fimanu syncs the files you select once a day. Each sync records new
+        versions, comments, and dev resource links. Widgets show complete days
+        only, so today's edits appear after the next daily sync. Manage which
+        files are tracked from the Files tab.
       </P>
 
       <H>Embeds</H>

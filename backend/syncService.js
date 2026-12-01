@@ -2,6 +2,8 @@ const supabase = require("./supabaseClient");
 const figma = require("./figmaService");
 const { encrypt, decrypt } = require("./tokenCrypto");
 const { createCoalescer } = require("./lib/coalesce");
+const { periodStart, isDue, isUntouched } = require("./lib/syncWindow");
+const { invalidateOwner } = require("./activityStore");
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -68,375 +70,200 @@ async function getOwnerToken(ownerId, cache) {
   return token;
 }
 
-/**
- * Main sync function — pulls Figma data and upserts into Supabase.
- * Resolves EACH file's owner token (refreshing if expired) instead of a single
- * global user.
- */
-async function runSync() {
-  console.log(`[sync-v3] Starting full sync at ${new Date().toISOString()}`);
+// ============================================================
+// Per-file sync
+// ============================================================
 
-  const sessionData = {
-    files_synced: 0,
-    new_versions_found: 0,
-    status: "success",
-    error_message: null,
-  };
+const FILE_COLS =
+  "id, file_key, owner_user_id, sync_cursor, sync_completed, last_sync_check, updated_at";
 
-  const tokenCache = new Map();
+/** Await a Supabase query and throw its error instead of silently dropping it. */
+async function run(query) {
+  const res = await query;
+  if (res.error) throw new Error(res.error.message);
+  return res;
+}
 
-  try {
-    // Get all tracked files WITH their owner.
-    const { data: files, error: fileErr } = await supabase
-      .from("figma_files")
-      .select("id, file_key, owner_user_id");
-
-    if (fileErr) throw fileErr;
-
-    console.log(`[sync] Processing ${files?.length || 0} files`);
-
-    for (const fileRow of files || []) {
-      const fileKey = fileRow.file_key;
-      const ownerId = fileRow.owner_user_id;
-      try {
-        const token = await getOwnerToken(ownerId, tokenCache);
-        if (!token) {
-          console.warn(`[sync] ${fileKey}: no owner token available, skipping`);
-          continue;
-        }
-
-        // -- File metadata
-        const meta = await figma.getFileMeta(fileKey, token);
-        await sleep(300);
-
-        // Update the snapshotted row by id. Never insert here: if the owner
-        // untracked the file since the snapshot, the row is gone and must stay gone.
-        const { data: updated, error: upErr } = await supabase
-          .from("figma_files")
-          .update({
-            name: meta.name,
-            thumbnail_url: meta.thumbnailUrl,
-            last_modified: meta.lastModified,
-            updated_at: new Date().toISOString(),
-            last_synced_at: new Date().toISOString(),
-          })
-          .eq("id", fileRow.id)
-          .select("id");
-
-        if (upErr) {
-          console.error(`[sync] Failed to update file record for ${fileKey}:`, upErr.message);
-          continue;
-        }
-        if (!updated || updated.length === 0) {
-          console.log(`[sync] ${fileKey}: untracked during this run, skipping`);
-          continue;
-        }
-
-        const fileId = fileRow.id;
-
-        // -- Fetch all versions
-        const versions = await figma.getFileVersions(fileKey, token);
-        console.log(`[sync] ${fileKey}: Found ${versions.length} total versions`);
-
-        const inserted = await processNewVersions(fileId, fileKey, versions);
-        sessionData.new_versions_found += inserted;
-        sessionData.files_synced++;
-
-        await sleep(300);
-        await syncCommentsAndResources(fileId, fileKey, token);
-      } catch (fileErr2) {
-        console.error(`[sync] ${fileKey}: Failed:`, fileErr2.message);
-      }
+// There is only one sync a day, so a rate-limited call waits its turn rather
+// than giving the file up until the next retry.
+async function withRetry(call) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await call();
+    } catch (err) {
+      const waitS = Number(err.response?.headers?.["retry-after"]) || 30;
+      if (err.response?.status !== 429 || attempt === 3 || waitS > 120) throw err;
+      await sleep(waitS * 1000);
     }
-  } catch (err) {
-    console.error(`[sync] Fatal:`, err.message);
-    sessionData.status = "error";
-    sessionData.error_message = err.message;
   }
+}
 
-  await supabase.from("sync_sessions").insert(sessionData);
-  console.log(`[sync] Done. Files: ${sessionData.files_synced}, New versions: ${sessionData.new_versions_found}`);
-  return sessionData;
+/** Insert versions, ignoring ones already stored. Returns how many were new. */
+async function insertVersions(fileId, versions) {
+  if (versions.length === 0) return 0;
+  const rows = versions.map((v) => ({
+    file_id: fileId,
+    version_id: v.id,
+    label: v.label || null,
+    description: v.description || null,
+    created_at: v.created_at,
+    created_by_figma_user_id: v.user ? v.user.id : null,
+    created_by_handle: v.user ? v.user.handle : null,
+  }));
+  const { count } = await run(
+    supabase.from("file_versions").upsert(rows, {
+      onConflict: "file_id,version_id",
+      ignoreDuplicates: true,
+      count: "exact",
+    }),
+  );
+  return count || 0;
 }
 
 /**
- * Page sync — called every few seconds (or via cron).
- * Processes ONE file task per call (round-robin, stateless/serverless friendly).
- * Resolves the file's owner token.
+ * Page backward from the newest version until one is already stored. Nothing is
+ * written until the walk finishes: a partial write would look like "already
+ * known" to the next sync and leave a permanent gap.
  */
-async function runPageSync() {
-  const tokenCache = new Map();
-
-  // Collect all files WITH owner, ordered by updated_at ascending (oldest first).
-  const { data: files } = await supabase
-    .from("figma_files")
-    .select("file_key, updated_at, owner_user_id")
-    .order("updated_at", { ascending: true, nullsFirst: true });
-
-  const tasks = (files || []).map((f) => ({
-    fileKey: f.file_key,
-    ownerId: f.owner_user_id,
-    updatedAt: f.updated_at,
-  }));
-
-  if (tasks.length === 0) return false;
-
-  // Oldest updatedAt (nulls first) at the front.
-  tasks.sort((a, b) => {
-    if (a.updatedAt === null && b.updatedAt === null) return 0;
-    if (a.updatedAt === null) return -1;
-    if (b.updatedAt === null) return 1;
-    return new Date(a.updatedAt) - new Date(b.updatedAt);
-  });
-
-  const task = tasks[0];
-  const { fileKey, ownerId } = task;
-
-  // Resolve this file's owner token (refresh if needed). Every tracked file must
-  // have an owner with a valid OAuth token — there is no PAT fallback anymore.
-  const token = ownerId ? await getOwnerToken(ownerId, tokenCache) : null;
-  if (!token) {
-    console.warn(
-      `[page-sync-v3] ${fileKey}: no owner OAuth token available (owner ${ownerId || "none"}), skipping`,
-    );
-    // Rotate this file to the back of the queue so a tokenless file doesn't block others.
-    // Scope to this owner's row only; other tenants tracking the same key keep their place.
-    let rotate = supabase
-      .from("figma_files")
-      .update({ updated_at: new Date().toISOString() })
-      .eq("file_key", fileKey);
-    rotate = ownerId ? rotate.eq("owner_user_id", ownerId) : rotate.is("owner_user_id", null);
-    await rotate;
-    return false;
-  }
-
-  console.log(
-    `[page-sync-v3] Processing ${fileKey} (owner ${ownerId}, using OAuth token)`,
-  );
-
-  try {
-    // Fetch current state from DB (scoped to owner when known).
-    let fileQuery = supabase
-      .from("figma_files")
-      .select("id, sync_cursor, sync_completed, last_sync_check, owner_user_id")
-      .eq("file_key", fileKey);
-    if (ownerId) fileQuery = fileQuery.eq("owner_user_id", ownerId);
-
-    let { data: fileRow, error: fetchErr } = await fileQuery.maybeSingle();
-    if (fetchErr) throw fetchErr;
-
-    const now = new Date();
-
-    // Move this file to the back of the queue immediately.
-    if (fileRow) {
-      await supabase
-        .from("figma_files")
-        .update({ updated_at: now.toISOString() })
-        .eq("id", fileRow.id);
-    }
-
-    let updateFound = false;
-
-    // --- FORWARD SYNC (fetch newest versions) ---
-    const fiveMins = 5 * 60 * 1000;
-    const lastCheck = fileRow?.last_sync_check
-      ? new Date(fileRow.last_sync_check)
-      : new Date(0);
-
-    if (fileRow && now - lastCheck > fiveMins) {
-      console.log(`[page-sync-v3] ${fileKey}: Checking for NEW versions...`);
-
-      // Refresh metadata first. This is what keeps last_modified current (the
-      // Stale badge reads it) and doubles as the reachability check: a 403/404
-      // throws here, so last_synced_at is never advanced for unreachable files.
-      const meta = await figma.getFileMeta(fileKey, token);
-      await sleep(300);
-
-      // Page BACKWARD from the newest until we hit an already-known version_id
-      // (or a safety cap) so bursts of >30 versions between checks aren't lost.
-      const { data: knownRows } = await supabase
+async function pullNewVersions(file, token) {
+  const fresh = [];
+  let cursor = null;
+  do {
+    const page = await withRetry(() => figma.getFileVersionsPage(file.file_key, cursor, token));
+    if (page.versions.length === 0) break;
+    const { data } = await run(
+      supabase
         .from("file_versions")
         .select("version_id")
-        .eq("file_id", fileRow.id);
-      const knownIds = new Set((knownRows || []).map((r) => r.version_id));
+        .eq("file_id", file.id)
+        .in("version_id", page.versions.map((v) => v.id)),
+    );
+    const known = new Set(data.map((r) => r.version_id));
+    fresh.push(...page.versions.filter((v) => !known.has(v.id)));
+    if (known.size > 0) break;
+    cursor = page.nextCursor;
+    await sleep(300);
+  } while (cursor);
+  return insertVersions(file.id, fresh);
+}
 
-      const collected = [];
-      let cursor = null;
-      let pages = 0;
-      const SAFETY_CAP = 10; // up to ~300 recent versions per check
-      while (pages < SAFETY_CAP) {
-        const { versions, nextCursor } = await figma.getFileVersionsPage(
-          fileKey,
-          cursor,
-          token,
-        );
-        if (!versions.length) break;
-        collected.push(...versions);
-        const hitKnown = versions.some((v) => knownIds.has(v.id));
-        if (hitKnown || !nextCursor) break;
-        cursor = nextCursor;
-        pages++;
-        await sleep(300);
-      }
+/** Fetch the rest of a file's history, saving the cursor per page so an
+ *  interrupted backfill resumes where it stopped. */
+async function backfillVersions(file, token) {
+  let cursor = file.sync_cursor;
+  if (cursor && cursor.startsWith("{")) cursor = JSON.parse(cursor);
 
-      const inserted = await processNewVersions(fileRow.id, fileKey, collected);
-      if (inserted > 0) updateFound = true;
-
-      await sleep(300);
-      await syncCommentsAndResources(fileRow.id, fileKey, token);
-
-      await supabase
+  let inserted = 0;
+  do {
+    const page = await withRetry(() => figma.getFileVersionsPage(file.file_key, cursor, token));
+    inserted += await insertVersions(file.id, page.versions);
+    cursor = page.versions.length > 0 ? page.nextCursor : null;
+    await run(
+      supabase
         .from("figma_files")
         .update({
-          name: meta.name,
-          thumbnail_url: meta.thumbnailUrl,
-          last_modified: meta.lastModified,
-          last_sync_check: now.toISOString(),
-          last_synced_at: now.toISOString(),
+          sync_cursor: cursor && typeof cursor === "object" ? JSON.stringify(cursor) : cursor,
+          sync_completed: !cursor,
         })
-        .eq("id", fileRow.id);
-    }
-
-    // Row deleted since the snapshot (the owner untracked it). New files are
-    // created by POST /api/user/files and onboarding, never by the sync.
-    if (!fileRow) {
-      return updateFound;
-    }
-
-    if (fileRow.sync_completed) {
-      return updateFound;
-    }
-
-    const fileId = fileRow.id;
-    let currentCursor = fileRow.sync_cursor;
-
-    if (typeof currentCursor === "string" && currentCursor.startsWith("{")) {
-      try {
-        currentCursor = JSON.parse(currentCursor);
-      } catch (e) {
-        console.warn(`[page-sync-v3] Failed to parse cursor for ${fileKey}:`, currentCursor);
-      }
-    }
-
-    if (!currentCursor) {
-      const { data: oldest } = await supabase
-        .from("file_versions")
-        .select("version_id")
-        .eq("file_id", fileId)
-        .order("created_at", { ascending: true })
-        .limit(1)
-        .maybeSingle();
-      currentCursor = oldest ? oldest.version_id : null;
-    }
-
-    console.log(
-      `[page-sync-v3] ${fileKey}: Backfilling versions before ${typeof currentCursor === "string" ? currentCursor : "(start)"}`,
+        .eq("id", file.id),
     );
+    await sleep(300);
+  } while (cursor);
+  return inserted;
+}
 
-    const { versions, nextCursor } = await figma.getFileVersionsPage(
-      fileKey,
-      currentCursor,
-      token,
-    );
+/** Sync one file. Returns the number of new versions, or throws. */
+async function syncFile(file, tokenCache) {
+  const startedAt = new Date().toISOString();
+  const setFile = (fields) =>
+    run(supabase.from("figma_files").update(fields).eq("id", file.id).select("id"));
 
-    if (versions.length === 0) {
-      console.log(`[page-sync-v3] ${fileKey}: Reached end of history`);
-      await supabase
-        .from("figma_files")
-        .update({ sync_completed: true, sync_cursor: null })
-        .eq("id", fileId);
-      return updateFound;
-    }
+  await setFile({ updated_at: startedAt });
 
-    const inserted = await processNewVersions(fileId, fileKey, versions);
-    if (inserted > 0 || versions.length > 0) updateFound = true;
+  const token = await getOwnerToken(file.owner_user_id, tokenCache);
+  if (!token) throw new Error("no owner token available");
 
-    const serializedNextCursor =
-      nextCursor && typeof nextCursor === "object"
-        ? JSON.stringify(nextCursor)
-        : nextCursor;
+  const meta = await withRetry(() => figma.getFileMeta(file.file_key, token));
 
-    await supabase
-      .from("figma_files")
-      .update({
-        sync_cursor: serializedNextCursor,
-        sync_completed: !nextCursor,
-      })
-      .eq("id", fileId);
+  // Update the snapshotted row by id. Never insert here: if the owner untracked
+  // the file since the snapshot, the row is gone and must stay gone.
+  const { data: rows } = await setFile({
+    name: meta.name,
+    thumbnail_url: meta.thumbnailUrl,
+    last_modified: meta.lastModified,
+    last_synced_at: startedAt,
+  });
+  if (rows.length === 0) return 0;
 
-    return updateFound;
-  } catch (err) {
-    if (err.response?.status === 429) {
-      console.warn(`[page-sync-v3] ${fileKey}: Rate limited (429)`);
-    } else {
-      console.error(`[page-sync-v3] ${fileKey}: Error:`, err.message);
-    }
-    return false;
+  let inserted = 0;
+  if (!file.sync_completed || !isUntouched(file, meta.lastModified)) {
+    await sleep(300);
+    if (file.sync_completed || file.sync_cursor) inserted += await pullNewVersions(file, token);
+    if (!file.sync_completed) inserted += await backfillVersions(file, token);
   }
+
+  await sleep(300);
+  await syncCommentsAndResources(file.id, file.file_key, token);
+
+  await setFile({ last_sync_check: startedAt });
+  return inserted;
+}
+
+// ============================================================
+// Daily sync + first sync of newly added files
+// ============================================================
+
+// Syncs run one at a time, so the daily run and newly added files never hit
+// Figma (or refresh the same owner's token) concurrently.
+let queue = Promise.resolve();
+function enqueue(job) {
+  const result = queue.then(job);
+  queue = result.catch(() => {});
+  return result;
 }
 
 /**
- * Shared logic to process and aggregate versions.
+ * Fetch every file that hasn't been synced this sync day. Safe to call as often
+ * as a scheduler likes: once everything is synced it is a single small query.
  */
-async function processNewVersions(fileId, fileKey, versions) {
-  if (!versions || versions.length === 0) return 0;
+async function syncDueFiles() {
+  const period = new Date(periodStart()).toISOString();
+  const { data } = await run(
+    supabase
+      .from("figma_files")
+      .select(FILE_COLS)
+      .or(`last_sync_check.is.null,last_sync_check.lt.${period}`)
+      .order("last_sync_check", { ascending: true, nullsFirst: true }),
+  );
+  const due = data.filter((f) => isDue(f));
+  const session = { files_synced: 0, new_versions_found: 0 };
+  if (due.length === 0) return session;
 
-  const { data: existingRows } = await supabase
-    .from("file_versions")
-    .select("version_id")
-    .eq("file_id", fileId);
-  const existingIds = new Set((existingRows || []).map((r) => r.version_id));
-  const newVersions = versions.filter((v) => !existingIds.has(v.id));
+  console.log(`[sync] Daily sync: ${due.length} file(s) due`);
+  const tokenCache = new Map();
+  const failed = [];
 
-  if (newVersions.length > 0) {
-    const rows = newVersions.map((v) => ({
-      file_id: fileId,
-      version_id: v.id,
-      label: v.label || null,
-      description: v.description || null,
-      created_at: v.created_at,
-      created_by_figma_user_id: v.user ? v.user.id : null,
-      created_by_handle: v.user ? v.user.handle : null,
-    }));
-
-    await supabase.from("file_versions").upsert(rows, { onConflict: "file_id,version_id" });
-
-    const byDate = {};
-    for (const v of newVersions) {
-      const date = v.created_at.slice(0, 10);
-      byDate[date] = (byDate[date] || 0) + 1;
+  for (const file of due) {
+    try {
+      session.new_versions_found += await syncFile(file, tokenCache);
+      session.files_synced++;
+    } catch (err) {
+      console.error(`[sync] ${file.file_key}: failed:`, err.message);
+      failed.push(file.file_key);
     }
-    for (const date of Object.keys(byDate)) {
-      const dateStart = date + "T00:00:00.000Z";
-      const dateEnd = date + "T23:59:59.999Z";
-      const { count: absoluteCount } = await supabase
-        .from("file_versions")
-        .select("id", { count: "exact", head: true })
-        .eq("file_id", fileId)
-        .gte("created_at", dateStart)
-        .lte("created_at", dateEnd);
-
-      const { data: existing } = await supabase
-        .from("daily_activity")
-        .select("id")
-        .eq("file_id", fileId)
-        .eq("activity_date", date)
-        .maybeSingle();
-      if (existing) {
-        await supabase
-          .from("daily_activity")
-          .update({ version_count: absoluteCount || 0 })
-          .eq("id", existing.id);
-      } else {
-        await supabase
-          .from("daily_activity")
-          .insert({ file_id: fileId, activity_date: date, version_count: absoluteCount || 0 });
-      }
-    }
-    console.log(`[page-sync-v3] ${fileKey}: Inserted ${newVersions.length} versions`);
-    return newVersions.length;
   }
-  return 0;
+  for (const file of due) invalidateOwner(file.owner_user_id);
+
+  const { error } = await supabase.from("sync_sessions").insert({
+    ...session,
+    status: session.files_synced > 0 ? "success" : "error",
+    error_message: failed.length ? `Failed: ${failed.join(", ")}` : null,
+  });
+  if (error) console.error("[sync] Could not record session:", error.message);
+  console.log(
+    `[sync] Done. Files: ${session.files_synced}, new versions: ${session.new_versions_found}, failed: ${failed.length}`,
+  );
+  return session;
 }
 
 /**
@@ -498,26 +325,31 @@ async function syncCommentsAndResources(fileId, fileKey, token) {
   }
 }
 
-// Every user-reachable trigger goes through this: concurrent callers share one
-// run, and a call within the cooldown after a run finishes is skipped.
+// Every scheduler trigger goes through this: concurrent callers share one run,
+// and a call within the cooldown after a run finishes is skipped.
 const SYNC_COOLDOWN_MS = 60 * 1000;
-const runSyncCoalesced = createCoalescer(() => runSync(), { cooldownMs: SYNC_COOLDOWN_MS });
+const runDailySync = createCoalescer(() => enqueue(syncDueFiles), { cooldownMs: SYNC_COOLDOWN_MS });
 
-// At most one delayed sync is pending at a time; later calls fold into it.
-let pendingSyncTimer = null;
-function runSyncAfterDelay(ms = 30000) {
-  if (pendingSyncTimer) return;
-  pendingSyncTimer = setTimeout(() => {
-    pendingSyncTimer = null;
-    runSyncCoalesced().catch((e) => console.error(e));
-  }, ms);
+/** Pull a just-added file's history in the background, so its owner doesn't wait
+ *  for the next daily sync. No-op if it was already synced this sync day. */
+function syncNewFile(fileId) {
+  enqueue(async () => {
+    const { data: file } = await run(
+      supabase.from("figma_files").select(FILE_COLS).eq("id", fileId).maybeSingle(),
+    );
+    if (!file) return;
+    if (file.sync_completed && Date.parse(file.last_sync_check) >= periodStart()) return;
+    try {
+      await syncFile(file, new Map());
+    } finally {
+      invalidateOwner(file.owner_user_id);
+    }
+  }).catch((err) => console.error("[sync] First sync failed:", err.message));
 }
 
 module.exports = {
-  runSync,
-  runSyncCoalesced,
-  runPageSync,
-  runSyncAfterDelay,
+  runDailySync,
+  syncNewFile,
   ensureFreshToken,
   getOwnerToken,
 };

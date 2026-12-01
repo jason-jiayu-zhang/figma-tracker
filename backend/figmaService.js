@@ -6,6 +6,8 @@ const BASE_URL = "https://api.figma.com/v1";
 
 const figmaApi = axios.create({
   baseURL: BASE_URL,
+  // Syncs run one at a time, so a hung request would block every later one.
+  timeout: 30000,
 });
 
 /**

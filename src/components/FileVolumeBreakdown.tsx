@@ -1,13 +1,12 @@
 import React, { useMemo } from 'react';
 import { Link } from 'react-router';
-import { ActivityData, FigmaFile } from '../types';
+import { FileVolume } from '../types';
 import { formatDistanceToNowStrict } from 'date-fns';
 import { BarChart3 } from 'lucide-react';
 import { EmptyState, colorForKey } from './ui';
 
 interface FileVolumeBreakdownProps {
-  activity: ActivityData | null;
-  files: Pick<FigmaFile, "file_key" | "last_modified">[];
+  files: FileVolume[];
   // Public embed context: drop the internal <Link> empty state and allow the
   // card corner radius / text color to be themed via query params.
   embedded?: boolean;
@@ -16,8 +15,9 @@ interface FileVolumeBreakdownProps {
   cardColors?: string[];
 }
 
+type DisplayItem = { fileKey: string; name: string; count: number; lastModified?: string | null };
+
 export default function FileVolumeBreakdown({
-  activity,
   files,
   embedded = false,
   cardRadius,
@@ -25,28 +25,11 @@ export default function FileVolumeBreakdown({
   cardColors = [],
 }: FileVolumeBreakdownProps) {
   const { displayItems, total } = useMemo(() => {
-    if (!activity || !activity.rows) return { displayItems: [], total: 0 };
-    const map: Record<string, { fileKey: string; name: string; count: number; lastModified?: string }> = {};
-    let total = 0;
+    const sorted = files
+      .map((f): DisplayItem => ({ fileKey: f.file_key, name: f.name, count: f.version_count, lastModified: f.last_modified }))
+      .sort((a, b) => b.count - a.count);
+    const total = sorted.reduce((acc, f) => acc + f.count, 0);
 
-    activity.rows.forEach(row => {
-      if (!row.figma_files) return;
-      const { file_key, name } = row.figma_files;
-      if (!map[file_key]) {
-        map[file_key] = { fileKey: file_key, name, count: 0 };
-      }
-      map[file_key].count += row.version_count;
-      total += row.version_count;
-    });
-
-    // Enrich with last_modified from the files list
-    files.forEach(f => {
-      if (map[f.file_key]) {
-        map[f.file_key].lastModified = f.last_modified;
-      }
-    });
-
-    const sorted = Object.values(map).sort((a, b) => b.count - a.count);
     const top3 = sorted.slice(0, 3);
     const others = sorted.slice(3);
     const otherCount = others.reduce((acc, curr) => acc + curr.count, 0);
@@ -58,7 +41,7 @@ export default function FileVolumeBreakdown({
     }
 
     return { displayItems, total };
-  }, [activity, files]);
+  }, [files]);
 
   if (displayItems.length === 0)
     return (

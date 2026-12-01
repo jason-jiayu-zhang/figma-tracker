@@ -65,11 +65,13 @@ database only adds what is missing — it never drops columns or data.
   `Intl.DateTimeFormat().resolvedOptions().timeZone`).
 
 ## Sync accuracy (backend)
-- `runSync`/`runPageSync` select each file together with its `owner_user_id` and resolve
-  that owner's `access_token` (refreshing if expired). Tokens are per file owner, never a
-  single shared account.
-- Forward sync (`getFileVersionsPage(fileKey, null, token)`) **pages backward** until it
-  hits an already-known `version_id` (or a safety cap), so bursts >30 versions aren't lost.
+- The daily sync (`runDailySync`) selects each file together with its `owner_user_id` and
+  resolves that owner's `access_token` (refreshing if expired). Tokens are per file owner,
+  never a single shared account.
+- Each file is fetched once per sync day (08:00 UTC rollover, `backend/lib/syncWindow.js`).
+  New versions are found by **paging backward** until an already-known `version_id`, and are
+  written only once that walk finishes, so a failed run can't leave a gap.
+- Data routes read `backend/activityStore.js` and never show the current day.
 - Token refresh: `figmaService.js` POSTs `grant_type=refresh_token` to Figma's token
   endpoint when `token_expires_at` is near/past, then persists the new token + expiry.
 
@@ -90,7 +92,6 @@ database only adds what is missing — it never drops columns or data.
 `APP_URL` (root site), `APP_DASHBOARD_URL` (app subdomain; optional single-origin),
 `SESSION_SECRET`, `TOKEN_ENCRYPTION_KEY` (encrypts Figma OAuth tokens at rest; server
 refuses to start without it), `CRON_SECRET` (auth for external-cron sync endpoints),
-`FIGMA_WEBHOOK_PASSCODE` (auth for `POST /api/webhook` deliveries),
 `RESIDENT_SYNC` (`off` when an external cron drives sync). Local-only: `DEV_LOGIN=1`
 unlocks the localhost OAuth bypass.
 Frontend build: `VITE_API_URL`, `VITE_APP_DASHBOARD_URL`, `VITE_IS_APP`.
