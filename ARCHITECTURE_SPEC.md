@@ -92,7 +92,7 @@ database only adds what is missing — it never drops columns or data.
 `APP_URL` (root site), `APP_DASHBOARD_URL` (app subdomain; optional single-origin),
 `SESSION_SECRET`, `TOKEN_ENCRYPTION_KEY` (encrypts Figma OAuth tokens at rest; server
 refuses to start without it), `CRON_SECRET` (auth for external-cron sync endpoints),
-`RESIDENT_SYNC` (`off` when an external cron drives sync). Local-only: `DEV_LOGIN=1`
+`RESIDENT_SYNC` (`on`/`off`; defaults to on only when `APP_URL` is https). Local-only: `DEV_LOGIN=1`
 unlocks the localhost OAuth bypass.
 Frontend build: `VITE_API_URL`, `VITE_APP_DASHBOARD_URL`, `VITE_IS_APP`.
 See `.env.example` for the full list with placeholder values.

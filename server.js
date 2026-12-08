@@ -98,9 +98,11 @@ module.exports = app;
  * how Render runs it. Guarded so importing `app` (e.g. tests) doesn't listen.
  */
 if (require.main === module) {
-  // Resident background sync. ON by default (local dev). Set RESIDENT_SYNC=off when
-  // an EXTERNAL cron drives GET /api/sync instead. See DEPLOYMENT.md.
-  const RESIDENT_SYNC = process.env.RESIDENT_SYNC !== "off";
+  // Resident background sync. On by default only in a deployment (https APP_URL): a
+  // local server usually shares the production database, and its syncs would be real.
+  // RESIDENT_SYNC=on|off overrides; use off when an EXTERNAL cron drives GET /api/sync.
+  const RESIDENT_SYNC =
+    process.env.RESIDENT_SYNC === "on" || (process.env.RESIDENT_SYNC !== "off" && HTTPS_ORIGIN);
 
   if (RESIDENT_SYNC) {
     // Files are fetched once per sync day (08:00 UTC rollover); the hourly tick and
@@ -110,7 +112,7 @@ if (require.main === module) {
     cron.schedule("5 * * * *", sync, { timezone: "UTC" });
     sync();
   } else {
-    console.log("[service-v3] RESIDENT_SYNC=off — sync driven by external cron.");
+    console.log("[service-v3] Resident sync off — GET /api/sync drives it.");
   }
 
   app.listen(PORT, () => {
@@ -119,7 +121,7 @@ if (require.main === module) {
     console.log(
       RESIDENT_SYNC
         ? `   Sync: once a day (08:00 UTC rollover)\n`
-        : `   Sync: external cron → GET /api/sync\n`,
+        : `   Sync: only via GET /api/sync (set RESIDENT_SYNC=on to run it here)\n`,
     );
   });
 }

@@ -3,7 +3,7 @@ const { serverError } = require("../lib/http");
 const supabase = require("../supabaseClient");
 const { decrypt } = require("../tokenCrypto");
 const figma = require("../figmaService");
-const { ensureFreshToken, syncNewFile } = require("../syncService");
+const { ensureFreshToken, requestImport } = require("../syncService");
 const { invalidateOwner } = require("../activityStore");
 const { getSessionUser, clearSessionCookie } = supabase;
 const { isValidFileKey } = require("../lib/fileKeys");
@@ -195,7 +195,7 @@ router.post("/files", async (req, res) => {
       return res.status(502).json({ error: `Couldn't look up that file on Figma: ${detail}` });
     }
 
-    const { data: saved, error: upsertErr } = await supabase
+    const { error: upsertErr } = await supabase
       .from("figma_files")
       .upsert(
         {
@@ -204,13 +204,10 @@ router.post("/files", async (req, res) => {
           name: meta.name,
           thumbnail_url: meta.thumbnailUrl,
           last_modified: meta.lastModified,
-          updated_at: new Date().toISOString(),
           last_synced_at: new Date().toISOString(),
         },
         { onConflict: "owner_user_id,file_key" },
-      )
-      .select("id")
-      .single();
+      );
     if (upsertErr) throw upsertErr;
     invalidateOwner(user.id);
 
@@ -225,7 +222,7 @@ router.post("/files", async (req, res) => {
     });
 
     // Pull version history in the background (best-effort).
-    syncNewFile(saved.id);
+    requestImport(user.id);
   } catch (err) {
     console.error("[/api/user/files] Error:", err.message);
     serverError(res, err);

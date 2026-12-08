@@ -17,13 +17,18 @@ const FILES = [
   archived_at: null,
 }));
 
-const dayAgo = (d: number) => new Date(Date.now() - d * 86400000).toISOString().slice(0, 10);
+// Days before today in the viewer's timezone, like the real API.
+function dayAgo(d: number, tz: string) {
+  const day = new Date(new Intl.DateTimeFormat("en-CA", { timeZone: tz }).format(new Date()) + "T00:00:00Z");
+  day.setUTCDate(day.getUTCDate() - d);
+  return day.toISOString().slice(0, 10);
+}
 
-function activity(days: number) {
+function activity(days: number, tz: string) {
   const rows: unknown[] = [];
   const dailyTotals: Record<string, number> = {};
   for (let d = 1; d <= days; d++) {
-    const date = dayAgo(d);
+    const date = dayAgo(d, tz);
     // Deterministic pseudo-random so the preview doesn't flicker between fetches.
     const seed = Math.sin(d * 12.9898) * 43758.5453;
     const r = seed - Math.floor(seed);
@@ -37,7 +42,7 @@ function activity(days: number) {
     });
     if (total) dailyTotals[date] = total;
   }
-  return { rows, dailyTotals, lastDay: dayAgo(1) };
+  return { rows, dailyTotals, lastDay: dayAgo(1, tz) };
 }
 
 export function mockApi(): Plugin {
@@ -59,7 +64,7 @@ export function mockApi(): Plugin {
           case "/api/stats":
             return send(200, { filesTracked: FILES.length, totalVersions: 420, lastSync: new Date().toISOString() });
           case "/api/activity":
-            return send(200, activity(Number(url.searchParams.get("days")) || 365));
+            return send(200, activity(Number(url.searchParams.get("days")) || 365, url.searchParams.get("tz") || "America/Los_Angeles"));
           case "/api/files":
             return send(200, FILES);
           default:

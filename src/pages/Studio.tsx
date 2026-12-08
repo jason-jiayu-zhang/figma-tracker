@@ -519,20 +519,27 @@ export default function Studio() {
 
   // Both previews derive from the one year of activity already loaded, so changing
   // files or ranges never refetches.
+  const selectedRows = useMemo(
+    () =>
+      (activity?.rows ?? []).filter(
+        (r) => selectedFileKeys.length === 0 || selectedFileKeys.includes(r.figma_files.file_key),
+      ),
+    [activity, selectedFileKeys]
+  );
+
   const heatmapData = useMemo(() => {
     const totals: Record<string, number> = {};
-    for (const r of activity?.rows ?? []) {
-      if (selectedFileKeys.length > 0 && !selectedFileKeys.includes(r.figma_files.file_key)) continue;
+    for (const r of selectedRows) {
       totals[r.activity_date] = (totals[r.activity_date] || 0) + r.version_count;
     }
     return totals;
-  }, [activity, selectedFileKeys]);
+  }, [selectedRows]);
 
   const breakdownFiles = useMemo(() => {
     if (!activity) return [];
     const firstDay = format(subDays(parseISO(activity.lastDay), breakdown.days - 1), "yyyy-MM-dd");
     const volumes: Record<string, FileVolume> = {};
-    for (const r of activity.rows) {
+    for (const r of selectedRows) {
       if (r.activity_date < firstDay) continue;
       const { file_key, name } = r.figma_files;
       volumes[file_key] ||= {
@@ -544,7 +551,7 @@ export default function Studio() {
       volumes[file_key].version_count += r.version_count;
     }
     return Object.values(volumes);
-  }, [activity, files, breakdown.days]);
+  }, [activity, selectedRows, files, breakdown.days]);
 
   const checkerboard = useCallback(
     (): React.CSSProperties => ({

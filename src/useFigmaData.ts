@@ -4,11 +4,11 @@ import axios from "axios";
 import { Stats, ActivityData, FigmaFile } from "./types";
 import { getTimezone } from "./timezone";
 
-// Data only changes with the daily sync, so there is no auto-refresh. The exception
-// is a file added moments ago: its history imports in the background, so check
-// back until it lands.
-const PENDING_POLL_MS = 15000;
-const PENDING_MAX_POLLS = 20;
+// Data only changes with the daily sync, so there is no auto-refresh. The exceptions
+// are a file added moments ago, whose history is still importing, and a failed load:
+// check back until it lands, then stop.
+const POLL_MS = 15000;
+const MAX_POLLS = 20;
 
 /** Track a file. Standalone so callers that only add files don't load any data. */
 export async function addTrackedFile(fileKey: string): Promise<{ success: boolean; error?: string }> {
@@ -39,6 +39,7 @@ export function useFigmaData({
   const [files, setFiles] = useState<FigmaFile[]>([]);
   const [allFiles, setAllFiles] = useState<FigmaFile[]>([]);
   const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
   const fetchIdRef = useRef(0);
 
   const mode = mine ? "individual" : "all";
@@ -62,9 +63,11 @@ export function useFigmaData({
       setFiles(all.filter((f) => !f.archived_at));
       if (activityRes) setActivity(activityRes.data);
       if (statsRes) setStats(statsRes.data);
+      setFailed(false);
     } catch (err) {
       if (fetchIdRef.current !== currentFetchId) return;
       console.error("Failed to fetch Figma data:", err);
+      setFailed(true);
     } finally {
       if (fetchIdRef.current === currentFetchId) setLoading(false);
     }
@@ -74,17 +77,17 @@ export function useFigmaData({
     fetchData();
   }, [fetchData]);
 
-  const hasPending = allFiles.some((f) => f.pending);
+  const shouldPoll = failed || allFiles.some((f) => f.pending);
   useEffect(() => {
-    if (!hasPending) return;
+    if (!shouldPoll) return;
     let polls = 0;
     const id = setInterval(() => {
       if (document.visibilityState !== "visible") return;
-      if (++polls > PENDING_MAX_POLLS) return clearInterval(id);
+      if (++polls > MAX_POLLS) return clearInterval(id);
       fetchData();
-    }, PENDING_POLL_MS);
+    }, POLL_MS);
     return () => clearInterval(id);
-  }, [hasPending, fetchData]);
+  }, [shouldPoll, fetchData]);
 
   const removeFile = async (fileKey: string) => {
     try {

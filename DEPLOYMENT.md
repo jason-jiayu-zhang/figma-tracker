@@ -52,7 +52,7 @@ dashboard, never commit them.
 | `SESSION_SECRET` | Long random string used to sign the `ft_session` JWT. Generate with `openssl rand -hex 32`. **Never reuse the dev placeholder.** |
 | `TOKEN_ENCRYPTION_KEY` | Random string (≥32 chars) used to encrypt Figma OAuth tokens at rest (AES-256-GCM). The server **refuses to start** without it. Generate with `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`. Use a **different** value than dev, and **do not rotate it casually** — changing it makes already-encrypted tokens undecryptable (affected users must re-auth). |
 | `CRON_SECRET` | Shared secret that authorizes the cron-triggered sync endpoints. Generate with `openssl rand -hex 32`. Required whenever sync is driven by an external scheduler (see §6). |
-| `RESIDENT_SYNC` | Set to `off` when an external cron drives sync (§6). Leave unset to use the in-process daily schedule. |
+| `RESIDENT_SYNC` | Set to `off` when an external cron drives sync (§6). Leave unset to use the in-process daily schedule, which then runs only when `APP_URL` is https. |
 
 Do **not** set `DEV_LOGIN` in production. It unlocks `GET /api/oauth/dev-login`, a
 localhost-only bypass of Figma OAuth; the endpoint is already gated to non-HTTPS hosts,
@@ -147,7 +147,7 @@ DNS split. The Render URL works as-is if you don't want one.
 - Complete OAuth → lands on `/studio`, `ft_session` cookie set (httpOnly, Secure, SameSite=Lax).
 - `GET /api/user/me` returns the logged-in user (not 401).
 - Confirm sync is running: after 08:00 UTC the logs show `[sync] Daily sync: N file(s) due`
-  followed by `[sync] Done.` With an external cron (§6), its calls return `202`.
+  followed by `[sync] Done.` With an external cron (§6), its calls return `200` or `202`.
 
 ---
 
@@ -158,7 +158,9 @@ spins down when idle, so drive sync with a **free external scheduler** instead.
 
 **How it works:** with `RESIDENT_SYNC=off` the process just serves HTTP and idles; an
 external cron hits `GET /api/sync`, protected by `CRON_SECRET` (`protectCron` in
-`backend/routes/api.js`). The call answers `202` right away and syncs in the background.
+`backend/routes/api.js`). The call waits up to 20s, then answers `200` (done), `202`
+(still running) or `500` (a run failed; if it failed after its caller was answered, the
+next call reports it). Files that have failed for over 2 days don't count as a failure.
 It is idempotent: each file is fetched at most once per sync day, so extra calls cost one
 small query. `/api/sync/incremental` is the same endpoint under its older URL.
 
@@ -191,7 +193,8 @@ behavior rather than a broken app.
 ### 6.4 Verify
 - `curl -s -H "Authorization: Bearer $CRON_SECRET" https://<your-service>.onrender.com/api/sync`
   → `{"ok":true}`. Without the header → `401 Unauthorized`.
-- Confirm the cron-job.org execution history shows `202` responses.
+- Confirm the cron-job.org execution history shows `200` or `202` responses, and turn on
+  its failure notifications.
 
 > Security note: `protectCron` fails closed. With no `CRON_SECRET` set, the sync
 > endpoints return `401` rather than running — so `CRON_SECRET` must be set on any

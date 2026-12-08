@@ -57,7 +57,8 @@ TOKEN_ENCRYPTION_KEY=replace_me_with_a_random_32_byte_hex_string
 # Authorizes cron-driven sync endpoints (/api/sync, /api/sync/incremental)
 CRON_SECRET=
 
-# Set to `off` when an external scheduler drives sync instead of the in-process schedule
+# In-process daily sync: `on`, `off`, or empty for on only when APP_URL is https. Keep it off
+# locally if you share the production database
 RESIDENT_SYNC=
 
 # Local dev only: unlocks GET /api/oauth/dev-login to bypass Figma OAuth on localhost
@@ -90,13 +91,14 @@ The application will be available at `http://localhost:5173` (Vite dev server, w
 - `backend/`: Backend services, API routes, and workers.
   - `routes/`: Express routers (`api.js` for sync/data/public/badge endpoints, `oauth.js` for Figma OAuth + dev-login, `user.js` for session user, file tracking/archiving, and profile settings).
   - `syncService.js`: Once-daily version, comment, and dev-resource syncing with per-owner OAuth token refresh.
-  - `activityStore.js`: Per-owner copy of synced history, read from Supabase once per sync day and used by every data route.
+  - `activityStore.js`: Per-owner copy of synced history, kept in memory, re-read only when it changed, and used by every data route.
   - `figmaService.js`: Figma REST API client and pagination handling.
   - `supabaseClient.js`: Supabase service client and `ft_session` JWT cookie helpers.
   - `tokenCrypto.js`: AES-256-GCM encryption/decryption for stored OAuth tokens.
   - `badgeFont.js`: Embedded Urbanist WOFF2 subsets for server-rendered SVG badges.
   - `lib/streaks.js`: Activity streak calculation logic (with tests in `streaks.test.js`).
   - `lib/syncWindow.js`: Sync-day boundaries, retry and skip rules (with tests in `syncWindow.test.js`).
+  - `lib/throttle.js`: Per-account limit on user-triggered history imports (with tests in `throttle.test.js`).
   - `workers/onboardingWorker.js`: Background event worker for seeding initial files after OAuth callback.
 - `src/`: React + TypeScript frontend application.
   - `pages/`:
@@ -109,15 +111,15 @@ The application will be available at `http://localhost:5173` (Vite dev server, w
     - `About.tsx`, `Docs.tsx`, `Privacy.tsx`, `Terms.tsx`: Public documentation and legal pages.
   - `components/`: `TopNav.tsx`, `Heatmap.tsx`, `FileVolumeBreakdown.tsx`, `embedControls.tsx`, `AddFileModal.tsx`, `Footer.tsx`, `LegalLayout.tsx`, `Seo.tsx`, and shared UI primitives (`ui.tsx`).
   - `useFigmaData.ts`, `useEmbedSettings.ts`, `useStreakSettings.ts`, `useBreakdownSettings.ts`: Hooks for data fetching and persisted widget customization.
-- `server.js`: Express entry point — serves the built frontend (`dist/`), `/health`, and `/api`, and runs the resident sync schedule when `RESIDENT_SYNC` is not `off`.
+- `server.js`: Express entry point — serves the built frontend (`dist/`), `/health`, and `/api`, and runs the resident sync schedule in deployments (or with `RESIDENT_SYNC=on`).
 - `schema.sql`: Idempotent PostgreSQL schema for Supabase (`users`, `oauth_states`, `teams`, `figma_files`, `file_versions`, `file_comments`, `dev_resources`, `sync_sessions`, `daily_activity`).
 
 ## Sync Logic
 
 - **Once a Day**: A sync day starts at 08:00 UTC (midnight PST / 1am PDT). Each file is fetched once per sync day: metadata first, then only versions newer than those stored. Version history is skipped entirely for files that weren't touched.
-- **Complete Days Only**: Every data route stops at the last calendar day (in the viewer's timezone) that had fully ended when the sync day began. Today is never shown.
-- **Idempotent Trigger**: `GET /api/sync` (authorized with `CRON_SECRET`) syncs whatever is still due and does nothing otherwise, so it is safe to call at any frequency. Failed files are retried every 4 hours; interrupted backfills resume from `sync_cursor`.
-- **New Files**: Adding a file imports that file's history right away, without touching any other file.
+- **Complete Days Only**: Every data route stops at the last calendar day (in the viewer's timezone) that had fully ended when the sync day began. Today is never shown. If a file fails to sync, its owner's widgets hold at the last day that is complete for all of their files, for up to 2 days.
+- **Idempotent Trigger**: `GET /api/sync` (authorized with `CRON_SECRET`) syncs whatever is still due and does nothing otherwise, so it is safe to call at any frequency. It answers `200` when done, `202` when still running, and `500` when a run failed. Failed files are retried every 4 hours; interrupted backfills resume from `sync_cursor`.
+- **New Files**: Adding a file imports its history in the background without touching files that are already synced, limited to one import per account at a time with a 60s cooldown.
 
 ## License
 

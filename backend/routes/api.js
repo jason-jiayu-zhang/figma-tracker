@@ -4,7 +4,7 @@ const crypto = require("crypto");
 const router = express.Router();
 const supabase = require("../supabaseClient");
 const { getSessionUser } = supabase;
-const { runDailySync } = require("../syncService");
+const { runDailySync, takeSyncFailure } = require("../syncService");
 const { getSnapshot } = require("../activityStore");
 const { createTtlCache } = require("../lib/ttlCache");
 const { computeStreaks, shiftDay } = require("../lib/streaks");
@@ -227,11 +227,26 @@ function parseFileKeys(req) {
 
 // GET or POST /api/sync — scheduler entry point. Each file is fetched at most once
 // per sync day however often this is called, so a frequent schedule only adds
-// retries. Answers immediately: a run can outlast a scheduler's request timeout.
+// retries. Waits up to SYNC_WAIT_MS (schedulers time out around 30s): 200 when done,
+// 202 when still running, 500 when a run failed, including an earlier one whose
+// caller had already been answered.
 // /sync/incremental is the URL existing cron jobs were set up with.
-router.all(["/sync", "/sync/incremental"], protectCron, (req, res) => {
-  runDailySync().catch((err) => console.error("[sync] Daily sync failed:", err.message));
-  res.status(202).json({ ok: true });
+const SYNC_WAIT_MS = 20 * 1000;
+router.all(["/sync", "/sync/incremental"], protectCron, async (req, res) => {
+  let timer;
+  const result = await Promise.race([
+    runDailySync().catch((err) => {
+      console.error("[sync] Daily sync failed:", err.message);
+      return {};
+    }),
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve({ running: true }), SYNC_WAIT_MS);
+    }),
+  ]);
+  clearTimeout(timer);
+  const failure = takeSyncFailure();
+  if (failure) return res.status(500).json({ ok: false, error: failure, ...result });
+  res.status(result.running ? 202 : 200).json({ ok: true, ...result });
 });
 
 // ============================================================

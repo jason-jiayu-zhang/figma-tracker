@@ -2,7 +2,9 @@ const supabase = require("./supabaseClient");
 const figma = require("./figmaService");
 const { encrypt, decrypt } = require("./tokenCrypto");
 const { createCoalescer } = require("./lib/coalesce");
-const { periodStart, isDue, isUntouched } = require("./lib/syncWindow");
+const { createThrottle } = require("./lib/throttle");
+const { MAX_SEEDED_FILE_KEYS } = require("./lib/fileKeys");
+const { periodStart, isDue, isLost, isUntouched } = require("./lib/syncWindow");
 const { invalidateOwner } = require("./activityStore");
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -172,13 +174,10 @@ async function backfillVersions(file, token) {
   return inserted;
 }
 
-/** Sync one file. Returns the number of new versions, or throws. */
-async function syncFile(file, tokenCache) {
+async function syncFileOnce(file, tokenCache) {
   const startedAt = new Date().toISOString();
   const setFile = (fields) =>
     run(supabase.from("figma_files").update(fields).eq("id", file.id).select("id"));
-
-  await setFile({ updated_at: startedAt });
 
   const token = await getOwnerToken(file.owner_user_id, tokenCache);
   if (!token) throw new Error("no owner token available");
@@ -205,16 +204,33 @@ async function syncFile(file, tokenCache) {
   await sleep(300);
   await syncCommentsAndResources(file.id, file.file_key, token);
 
-  await setFile({ last_sync_check: startedAt });
+  await setFile({ last_sync_check: startedAt, updated_at: startedAt });
   return inserted;
+}
+
+/** Sync one file. Returns the number of new versions, or throws. A failure is
+ *  stamped after the fact, so a crash mid-file leaves it due right away. */
+async function syncFile(file, tokenCache) {
+  try {
+    return await syncFileOnce(file, tokenCache);
+  } catch (err) {
+    console.error(`[sync] ${file.file_key}: failed:`, err.message);
+    const { error } = await supabase
+      .from("figma_files")
+      .update({ updated_at: new Date().toISOString() })
+      .eq("id", file.id);
+    if (error) console.error(`[sync] ${file.file_key}: could not record failure:`, error.message);
+    throw err;
+  }
 }
 
 // ============================================================
 // Daily sync + first sync of newly added files
 // ============================================================
 
-// Syncs run one at a time, so the daily run and newly added files never hit
-// Figma (or refresh the same owner's token) concurrently.
+// Files sync one at a time, so the daily run and newly added files never hit Figma
+// (or refresh the same owner's token) concurrently. Queued per file, so neither has
+// to wait for all of the other.
 let queue = Promise.resolve();
 function enqueue(job) {
   const result = queue.then(job);
@@ -237,33 +253,36 @@ async function syncDueFiles() {
   );
   const due = data.filter((f) => isDue(f));
   const session = { files_synced: 0, new_versions_found: 0 };
-  if (due.length === 0) return session;
+  if (due.length === 0) return { ...session, files_failed: 0 };
 
   console.log(`[sync] Daily sync: ${due.length} file(s) due`);
   const tokenCache = new Map();
   const failed = [];
+  // Files that were still syncing recently. Long-lost ones fail every day, so they
+  // are logged but don't count as a failed run.
+  let files_failed = 0;
 
   for (const file of due) {
     try {
-      session.new_versions_found += await syncFile(file, tokenCache);
+      session.new_versions_found += await enqueue(() => syncFile(file, tokenCache));
       session.files_synced++;
-    } catch (err) {
-      console.error(`[sync] ${file.file_key}: failed:`, err.message);
+    } catch {
       failed.push(file.file_key);
+      if (!isLost({ ...file, updated_at: new Date().toISOString() })) files_failed++;
     }
   }
   for (const file of due) invalidateOwner(file.owner_user_id);
 
   const { error } = await supabase.from("sync_sessions").insert({
     ...session,
-    status: session.files_synced > 0 ? "success" : "error",
+    status: failed.length === 0 ? "success" : session.files_synced > 0 ? "partial" : "error",
     error_message: failed.length ? `Failed: ${failed.join(", ")}` : null,
   });
   if (error) console.error("[sync] Could not record session:", error.message);
   console.log(
     `[sync] Done. Files: ${session.files_synced}, new versions: ${session.new_versions_found}, failed: ${failed.length}`,
   );
-  return session;
+  return { ...session, files_failed };
 }
 
 /**
@@ -328,28 +347,61 @@ async function syncCommentsAndResources(fileId, fileKey, token) {
 // Every scheduler trigger goes through this: concurrent callers share one run,
 // and a call within the cooldown after a run finishes is skipped.
 const SYNC_COOLDOWN_MS = 60 * 1000;
-const runDailySync = createCoalescer(() => enqueue(syncDueFiles), { cooldownMs: SYNC_COOLDOWN_MS });
-
-/** Pull a just-added file's history in the background, so its owner doesn't wait
- *  for the next daily sync. No-op if it was already synced this sync day. */
-function syncNewFile(fileId) {
-  enqueue(async () => {
-    const { data: file } = await run(
-      supabase.from("figma_files").select(FILE_COLS).eq("id", fileId).maybeSingle(),
-    );
-    if (!file) return;
-    if (file.sync_completed && Date.parse(file.last_sync_check) >= periodStart()) return;
+let unreportedFailure = null;
+const runDailySync = createCoalescer(
+  async () => {
     try {
-      await syncFile(file, new Map());
-    } finally {
-      invalidateOwner(file.owner_user_id);
+      const result = await syncDueFiles();
+      if (result.files_failed > 0) unreportedFailure = `${result.files_failed} file(s) failed`;
+      return result;
+    } catch (err) {
+      unreportedFailure = "sync crashed";
+      throw err;
     }
-  }).catch((err) => console.error("[sync] First sync failed:", err.message));
+  },
+  { cooldownMs: SYNC_COOLDOWN_MS },
+);
+
+/** The last run's failure, once. Lets a scheduler learn about a run that outlasted
+ *  its request on its next call. */
+function takeSyncFailure() {
+  const failure = unreportedFailure;
+  unreportedFailure = null;
+  return failure;
 }
+
+/** Import the history of an owner's never-synced files, including any added while
+ *  this runs. Capped, and once per key, so delete/re-add can't keep it going. */
+async function importNewFiles(ownerId) {
+  const seen = new Set();
+  const tokenCache = new Map();
+  while (seen.size < MAX_SEEDED_FILE_KEYS) {
+    const { data } = await run(
+      supabase
+        .from("figma_files")
+        .select(FILE_COLS)
+        .eq("owner_user_id", ownerId)
+        .is("last_sync_check", null)
+        .order("created_at", { ascending: true }),
+    );
+    const file = data.find((f) => !seen.has(f.file_key));
+    if (!file) break;
+    seen.add(file.file_key);
+    await enqueue(() => syncFile(file, tokenCache)).catch(() => {});
+    invalidateOwner(ownerId);
+  }
+}
+
+// User-triggered, so limited per account: one import at a time, then a cooldown.
+const requestImport = createThrottle(importNewFiles, {
+  delayMs: 1000,
+  cooldownMs: SYNC_COOLDOWN_MS,
+});
 
 module.exports = {
   runDailySync,
-  syncNewFile,
+  takeSyncFailure,
+  requestImport,
   ensureFreshToken,
   getOwnerToken,
 };

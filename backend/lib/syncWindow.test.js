@@ -1,7 +1,7 @@
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
 
-const { periodStart, lastCompleteDay, isDue, isUntouched } = require("./syncWindow");
+const { periodStart, lastCompleteDay, isDue, isLost, ownerCutoff, isUntouched } = require("./syncWindow");
 
 const at = (iso) => Date.parse(iso);
 const iso = (ms) => new Date(ms).toISOString();
@@ -46,6 +46,41 @@ describe("isDue", () => {
     const failed = file("2026-07-10T08:05:00Z", "2026-07-14T08:05:00Z");
     assert.equal(isDue(failed, at("2026-07-14T09:05:00Z")), false);
     assert.equal(isDue(failed, at("2026-07-14T12:05:01Z")), true);
+  });
+});
+
+describe("ownerCutoff", () => {
+  const now = at("2026-07-14T09:00:00Z");
+  const today = "2026-07-14T08:05:00Z";
+  const yesterday = "2026-07-13T08:05:00Z";
+  const file = (last_sync_check, updated_at = last_sync_check, rest = {}) => ({ last_sync_check, updated_at, ...rest });
+  const cutoff = (...files) => iso(ownerCutoff(files, now)).slice(0, 10);
+
+  it("reaches today's rollover once every file has synced", () => {
+    assert.equal(cutoff(file(today), file(today)), "2026-07-14");
+  });
+  it("holds while a run is half finished", () => {
+    assert.equal(cutoff(file(today), file(yesterday)), "2026-07-13");
+  });
+  it("holds for a file that just started failing", () => {
+    assert.equal(cutoff(file(today), file(yesterday, today)), "2026-07-13");
+  });
+  it("stops holding for a file that has failed for over 2 days", () => {
+    const lost = file("2026-07-11T08:05:00Z", today);
+    assert.equal(isLost(lost), true);
+    assert.equal(cutoff(file(today), lost), "2026-07-14");
+  });
+  it("keeps moving when every file is lost", () => {
+    assert.equal(cutoff(file("2026-05-01T08:05:00Z", today)), "2026-07-14");
+  });
+  it("freezes, rather than adding empty days, when nothing has been attempted", () => {
+    const stopped = file("2026-07-01T08:05:00Z");
+    assert.equal(isLost(stopped), false);
+    assert.equal(cutoff(stopped), "2026-07-01");
+  });
+  it("ignores archived and never-synced files", () => {
+    assert.equal(cutoff(file(today), file(yesterday, yesterday, { archived_at: today }), file(null, today)), "2026-07-14");
+    assert.equal(cutoff(), "2026-07-14");
   });
 });
 

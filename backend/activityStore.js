@@ -1,23 +1,32 @@
 const supabase = require("./supabaseClient");
 const { createTtlCache } = require("./lib/ttlCache");
-const { periodStart } = require("./lib/syncWindow");
+const { ownerCutoff } = require("./lib/syncWindow");
 
-// Activity only changes when a sync runs, so each owner's history is read from
-// Supabase once per sync day and every route (stats, files, activity, streak,
-// embeds) is computed from that copy.
+// Activity only changes when a sync runs, so each owner's history is kept in memory
+// and every route (stats, files, activity, streak, embeds) is computed from it. Full
+// history is re-read only when the owner's file rows show that something changed.
 const PAGE_SIZE = 1000;
 const snapshots = createTtlCache({ ttlMs: 24 * 3600 * 1000, maxEntries: 200 });
+
+// Changes made by this process call invalidateOwner. Another process (a second
+// instance, a local server on the same database) can't, so recheck the file rows.
+const RECHECK_MS = 10 * 60 * 1000;
+
+const fingerprint = (files) =>
+  JSON.stringify([
+    ownerCutoff(files),
+    files.map((f) => [f.id, f.last_sync_check, f.archived_at]).sort(),
+  ]);
 
 async function loadSnapshot(user) {
   const { data: files, error } = await supabase
     .from("figma_files")
-    .select("id, file_key, name, last_modified, last_sync_check, last_synced_at, project_name, archived_at, created_at")
+    .select("id, file_key, name, last_modified, last_sync_check, last_synced_at, updated_at, project_name, archived_at, created_at")
     .eq("owner_user_id", user.id);
   if (error) throw error;
 
   const synced = files.map((f) => Date.parse(f.last_sync_check)).filter(Boolean);
-  const lastSync = synced.length ? Math.max(...synced) : null;
-  const cutoff = periodStart(lastSync ?? Date.now());
+  const cutoff = ownerCutoff(files);
 
   const versionsByFile = new Map(files.map((f) => [f.id, []]));
   if (files.length > 0) {
@@ -42,18 +51,30 @@ async function loadSnapshot(user) {
 
   return {
     cutoff,
-    lastSync: lastSync ? new Date(lastSync).toISOString() : null,
+    fingerprint: fingerprint(files),
+    lastSync: synced.length ? new Date(Math.max(...synced)).toISOString() : null,
     files: files.map((f) => ({ ...f, versions: versionsByFile.get(f.id) })),
   };
 }
 
-/** The owner's synced history up to the start of the last sync day. */
-function getSnapshot(user) {
-  const period = periodStart();
-  const hit = snapshots.get(user.id);
-  if (hit && hit.period === period) return hit.promise;
+async function reloadIfChanged(user, snapshot) {
+  const { data, error } = await supabase
+    .from("figma_files")
+    .select("id, last_sync_check, updated_at, archived_at")
+    .eq("owner_user_id", user.id);
+  if (error) throw error;
+  return fingerprint(data) === snapshot.fingerprint ? snapshot : loadSnapshot(user);
+}
 
-  const entry = { period, promise: loadSnapshot(user) };
+/** The owner's history up to the instant it is complete (see ownerCutoff). */
+function getSnapshot(user) {
+  const hit = snapshots.get(user.id);
+  if (hit && Date.now() - hit.checkedAt < RECHECK_MS) return hit.promise;
+
+  const entry = {
+    checkedAt: Date.now(),
+    promise: hit ? hit.promise.then((s) => reloadIfChanged(user, s)) : loadSnapshot(user),
+  };
   snapshots.set(user.id, entry);
   entry.promise.catch(() => {
     if (snapshots.get(user.id) === entry) snapshots.delete(user.id);
