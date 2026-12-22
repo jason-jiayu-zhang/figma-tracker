@@ -1,5 +1,11 @@
 # Project instructions
 
+## Working style
+
+- Do what I asked. If you notice other work worth doing, list it at the end and leave it alone.
+- Run the tests for what you changed, once. Run the full suite (`npm test`) once at the end. Don't benchmark, compare old and new, or re-run passing tests unless I ask.
+- For a bug that's hard to reproduce, or a risky change like a `schema.sql` migration, check as much as you need to.
+
 ## Styling
 
 - Stack is **Tailwind v4** (via `@tailwindcss/vite`). Design tokens live in `src/index.css` under `@theme` (colors, shadows, `--spacing`). Semantic tokens: `ink` / `body` / `muted` (text), `canvas` / `surface` / `line` / `hairline` (surfaces), `accent` (primary action), plus the Figma brand palette for categories.
