@@ -60,9 +60,9 @@ function FileRow({
     <tr
       role="row"
       style={{ animationDelay: `${Math.min(index, 8) * 40}ms` }}
-      className={`flex items-center justify-between gap-4 pl-6 pr-6 py-3 relative rounded-full shrink-0 w-full border border-line bg-surface shadow-card transition-[box-shadow,background-color] hover:bg-hairline/60 hover:shadow-card-hover animate-fade-in-up ${archived ? "opacity-60" : ""}`}
+      className={`flex items-center justify-between gap-4 pl-6 pr-6 py-3 relative rounded-full shrink-0 w-full border border-line bg-surface shadow-card transition-[box-shadow,background-color] hover:bg-hairline/60 hover:shadow-card-hover animate-fade-in-up max-sm:grid max-sm:grid-cols-[auto_1fr_auto] max-sm:gap-x-3 max-sm:gap-y-1 max-sm:pl-5 max-sm:pr-3 max-sm:rounded-3xl ${archived ? "opacity-60" : ""}`}
     >
-      <td role="cell" className="flex flex-[1_0_0] items-center gap-3 min-h-px min-w-[200px] relative overflow-hidden">
+      <td role="cell" className="flex flex-[1_0_0] items-center gap-3 min-h-px min-w-[200px] relative overflow-hidden max-sm:col-span-2 max-sm:min-w-0">
         <span
           aria-hidden="true"
           className="size-2.5 shrink-0 rounded-full border border-black/10"
@@ -70,7 +70,7 @@ function FileRow({
         />
         <span className="flex flex-col min-w-0">
           <span className="flex items-center gap-2 max-w-[240px] w-full">
-            <span className="font-extrabold relative shrink-0 text-[15px] text-ink tracking-[-0.15px] truncate">
+            <span className="font-extrabold relative shrink-0 text-[15px] text-ink tracking-[-0.15px] truncate max-sm:shrink max-sm:min-w-0">
               {file.name || "Untitled"}
             </span>
             {health === "stale" && (
@@ -96,14 +96,16 @@ function FileRow({
         </span>
       </td>
 
-      <td role="cell" className="flex-[1_0_0] font-semibold leading-[normal] min-h-px min-w-px relative text-[14px] text-body text-center tracking-[-0.14px] tabular-nums">
+      <td role="cell" className="flex-[1_0_0] font-semibold leading-[normal] min-h-px min-w-px relative text-[14px] text-body text-center tracking-[-0.14px] tabular-nums max-sm:col-start-1 max-sm:row-start-2 max-sm:pl-[22px] max-sm:text-left max-sm:text-[12px]">
         {file.versionCount ?? 0}
+        <span className="sm:hidden">{file.versionCount === 1 ? " version" : " versions"}</span>
       </td>
-      <td role="cell" className="flex-[1_0_0] font-medium leading-[normal] min-h-px min-w-px relative text-[14px] text-body text-center tracking-[-0.14px] tabular-nums">
+      <td role="cell" className="flex-[1_0_0] font-medium leading-[normal] min-h-px min-w-px relative text-[14px] text-body text-center tracking-[-0.14px] tabular-nums max-sm:col-start-2 max-sm:col-span-2 max-sm:row-start-2 max-sm:text-left max-sm:text-[12px]">
+        <span className="sm:hidden">{file.last_modified ? "Edited " : "Last edit: "}</span>
         {lastSync}
       </td>
 
-      <td role="cell" className="flex items-center gap-1">
+      <td role="cell" className="flex items-center gap-1 max-sm:col-start-3 max-sm:row-start-1">
         <button
           aria-label={`${archived ? "Unarchive" : "Archive"} ${file.name || file.file_key}`}
           title={archived ? "Unarchive — include in your widgets again" : "Archive — hide from widgets, keep syncing"}
@@ -305,8 +307,8 @@ export default function Files() {
           <div className="w-full max-w-[960px] mx-auto flex-1 flex flex-col">
             {hasFiles && (
             <table role="table" className="content-stretch flex flex-col gap-2 items-start relative shrink-0 w-full rounded-lg pb-2">
-              {/* Table Header */}
-              <thead role="rowgroup" className="w-full">
+              {/* Table Header (screen-reader only on narrow screens, where cells label themselves) */}
+              <thead role="rowgroup" className="w-full max-sm:sr-only">
                 <tr role="row" className="content-stretch flex items-center justify-between gap-4 pl-6 pr-6 py-1 relative shrink-0 w-full">
                   {/* pl-[22px] = row's status dot (10px) + gap-3 (12px), so the label sits over the name/ID text. */}
                   <th role="columnheader" scope="col" className="content-stretch flex flex-[1_0_0] items-center justify-start min-h-px min-w-[200px] pl-[22px] pr-4 relative font-medium leading-[normal] text-[13px] text-muted tracking-[-0.13px]">
