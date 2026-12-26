@@ -488,12 +488,10 @@ export default function Studio() {
     activeEmpty,
     activeBg,
     activeText,
-    activeScrollbar,
     activeTheme,
     accentColor,
     bgColor,
     setAccent,
-    setScrollbarColor,
     setLevelColor,
     setEmptyColor,
     setBgColor,
@@ -592,12 +590,9 @@ export default function Studio() {
                 ))}
               </div>
             </Field>
-            <div className="grid grid-cols-3 gap-4">
+            <div className="grid grid-cols-2 gap-4">
               <Field label="Accent">
-                <ColorPicker title="Accent color (generates the ramp and scrollbar)" color={accentColor} onChange={setAccent} />
-              </Field>
-              <Field label="Scroll">
-                <ColorPicker title="Scrollbar color" color={activeScrollbar} onChange={setScrollbarColor} />
+                <ColorPicker title="Accent color (generates the ramp)" color={accentColor} onChange={setAccent} />
               </Field>
               <Field label="Card">
                 <div className="flex items-center gap-2">

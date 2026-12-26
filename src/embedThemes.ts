@@ -57,7 +57,7 @@ export function estimateWidgetHeight(rectSize: number): number {
   const monthLabel = 10 * scale;
   const grid = 7 * rectSize + 6 * gap;
   const legend = 10 * scale + 8;
-  const heatmap = monthLabel + gap + grid + 8 + legend;
+  const heatmap = monthLabel + gap + grid + 4 + legend;
   const widgetPadding = 16 * 2; // EmbedWidget inner container padding
   return Math.ceil(heatmap + widgetPadding + 16); // + small buffer
 }

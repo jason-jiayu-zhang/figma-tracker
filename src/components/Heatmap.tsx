@@ -29,8 +29,6 @@ export interface HeatmapTheme {
   textColor?: string;
   tooltipBgColor?: string;
   tooltipTextColor?: string;
-  /** Horizontal scrollbar thumb. Defaults to the second ramp step. */
-  scrollbarColor?: string;
 }
 
 interface HeatmapProps {
@@ -73,7 +71,6 @@ export default function Heatmap({ data, theme = "light", customTheme, profileUrl
   const tLevelColors = customTheme?.levelColors ?? (isLight
     ? ["#ffe0cc", "#fdaf7a", "#f8722f", "#d1330f"]
     : ["#5c2410", "#9c3d14", "#e0651c", "#ff9a52"]);
-  const tScrollbar = customTheme?.scrollbarColor ?? tLevelColors[1] ?? tLevelColors[0];
   const tTooltipBg = customTheme?.tooltipBgColor ?? "#2C2C2C";
   const tTooltipText = customTheme?.tooltipTextColor ?? "white";
 
@@ -196,34 +193,18 @@ export default function Heatmap({ data, theme = "light", customTheme, profileUrl
       <div
         ref={containerRef}
         onScroll={handleMouseLeave}
+        // The grid scrolls sideways with its scrollbar hidden. The ::-webkit
+        // variant covers Safari < 18.2, which lacks `scrollbar-width`.
+        //
         // overflow-y-clip is load-bearing: `overflow-x: auto` alone would
-        // promote overflow-y from `visible` to `auto` (CSS spec), so the forced
-        // 6px horizontal scrollbar (.custom-scrollbar) eats vertical space and a
-        // phantom vertical scrollbar appears down the right edge — the "vertical
-        // overflow before hover" bug. `overflow-y-clip` removes the vertical
-        // scroll axis so no vertical scrollbar can render.
-        //
-        // That alone would let the horizontal scrollbar's reserved 6px clip the
-        // bottom cell row (only popped back into view on hover via scale-110),
-        // so the grid's bottom padding below must be >= that 6px to clear it.
-        //
-        // overflow-x-scroll (not auto) always reserves the 6px scrollbar track,
-        // so the card height is the same whether or not the grid currently
-        // overflows. With `auto` the track only appeared once layout settled
-        // (hover/resize), making the card jump taller by 6px.
-        className="overflow-x-scroll overflow-y-clip custom-scrollbar relative"
-        // Scrollbar picks up the widget's own palette (track = empty cell,
-        // thumb = mid/strong ramp steps) so it follows presets and custom themes.
-        style={{
-          "--sb-track": tEmptyColor,
-          "--sb-thumb": tScrollbar,
-          "--sb-thumb-hover": `color-mix(in srgb, ${tScrollbar} 80%, black)`,
-        } as React.CSSProperties}
+        // promote overflow-y from `visible` to `auto` (CSS spec), making the
+        // grid scrollable vertically too.
+        className="overflow-x-auto overflow-y-clip [scrollbar-width:none] [&::-webkit-scrollbar]:hidden relative"
       >
-        {/* Grid Container — pb-2 (8px) clears the 6px horizontal scrollbar so
-            overflow-y-clip doesn't cut off the bottom row of cells. */}
+        {/* Grid Container — pb-1 (4px) leaves room for the bottom row's hover
+            scale + ring, which overflow-y-clip would otherwise cut off. */}
         <div
-          className="pb-2"
+          className="pb-1"
           role="img"
           aria-label={`Activity heatmap: ${total} edits over the last ${days >= 365 ? "year" : `${days} days`}`}
           style={{ minWidth: weeks.length * (tRectSize + tGap) + 28 }}

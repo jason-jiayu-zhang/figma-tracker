@@ -280,7 +280,6 @@ export default function EmbedWidget() {
   const text = searchParams.get("text");
   const empty = searchParams.get("empty");
   const levels = hexListParam(searchParams.get("levels"), 4);
-  const scroll = searchParams.get("scroll");
   const radius = numParam(searchParams.get("radius"), 0, 24);
   const size = numParam(searchParams.get("size"), 4, 40);
 
@@ -291,7 +290,6 @@ export default function EmbedWidget() {
     emptyColor: hexParam(empty) || baseTheme.emptyColor,
     textColor: hexParam(text) || baseTheme.textColor,
     levelColors: levels || baseTheme.levelColors,
-    scrollbarColor: hexParam(scroll) || undefined,
     rectRadius: radius ?? baseTheme.rectRadius,
     rectSize: size ?? baseTheme.rectSize,
   };
